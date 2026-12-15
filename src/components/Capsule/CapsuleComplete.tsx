@@ -1,23 +1,15 @@
 import { motion } from 'framer-motion'
 import { Check, Loader2 } from 'lucide-react'
-import { useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAppStore } from '../../stores/appStore'
 import { spring } from '../../lib/animations'
 
 export function CapsuleComplete() {
-  const resetRecording = useAppStore((s) => s.resetRecording)
-  const setPipelineState = useAppStore((s) => s.setPipelineState)
   const editSelection = useAppStore((s) => s.editSelection)
   const { t } = useTranslation()
 
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      resetRecording()
-      setPipelineState('idle')
-    }, 1200)
-    return () => clearTimeout(timer)
-  }, [resetRecording, setPipelineState])
+  // Only the backend can finish a take. A suspended timer can fire after
+  // another recording starts and incorrectly reset the capsule to idle.
 
   // While in Edit Selection the "outputting" state means we're replacing the
   // selection — show a neutral "replacing" label, not a success check. The real

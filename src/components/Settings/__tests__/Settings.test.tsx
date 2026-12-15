@@ -48,7 +48,6 @@ vi.mock('framer-motion', () => ({
     {
       get:
         (_t, tag: string) =>
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
         ({ children, ...rest }: any) => {
           const domProps: Record<string, unknown> = {}
           for (const [k, v] of Object.entries(rest)) {
@@ -334,6 +333,24 @@ describe('LlmPane models 缓存：已有缓存时跳过 fetch', () => {
     expect(mockFetch).not.toHaveBeenCalled()
   })
 
+  it('切换 API key 后清空旧 endpoint 的 models 缓存', async () => {
+    useAppStore.getState().updateConfig({
+      llm_api_key: 'sk-old',
+      llm_base_url: 'https://api.openai.com/v1',
+      llm_provider: 'openai',
+    })
+    useAppStore.getState().setLlmModels(['old-model'])
+
+    renderSettings()
+    clickSidebarItem('settings.aiPolish')
+
+    await act(async () => {
+      useAppStore.getState().updateConfig({ llm_api_key: 'sk-new' })
+    })
+
+    expect(useAppStore.getState().llmModels).toEqual([])
+  })
+
   it('llmModels 为空且有 api key/url 时触发 fetchLlmModels', async () => {
     const { fetchLlmModels } = await import('../../../lib/tauri')
     const mockFetch = vi.mocked(fetchLlmModels)
@@ -428,6 +445,18 @@ describe('DirtyBar 行为', () => {
       expect(screen.getByText('Save')).toBeDefined()
       expect(screen.getByText('Reset')).toBeDefined()
     })
+  })
+
+  it('保存成功后显示成功提示', async () => {
+    renderSettings()
+    act(() => {
+      useAppStore.getState().updateConfig({ theme: 'dark' })
+    })
+    await waitFor(() => expect(screen.getByText('Save')).toBeDefined())
+
+    fireEvent.click(screen.getByText('Save'))
+
+    await waitFor(() => expect(screen.getByText('Settings saved')).toBeDefined())
   })
 })
 

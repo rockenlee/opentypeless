@@ -1,6 +1,7 @@
 pub mod cloud;
 pub mod openai;
 pub mod prompt;
+mod sse;
 
 use anyhow::Result;
 use async_trait::async_trait;

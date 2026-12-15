@@ -87,6 +87,7 @@
     "holdAndSay": "按住并说点什么"
   },
   "capsule": {
+    "preparing": "正在准备麦克风…",
     "cancelRecording": "取消录音",
     "transcribing": "转录中...",
     "cancelProcessing": "取消处理",
@@ -194,6 +195,9 @@
     "connectionFailed": "连接失败",
     "storedLocally": "存储在本地设备上。绝不会发送到 OpenTypeless 服务器。",
     "sttLanguage": "语言",
+    "qwenBilingual": "中文和英文（默认）",
+    "qwenAutoDetect": "自动检测语言",
+    "qwenHotwordHint": "符合要求的词典短词会作为热词随录音发送给阿里云，词典中的读音不会发送。",
     "model": "模型",
     "fetchModels": "获取可用模型",
     "modelsAvailable": "{{count}} 个模型可用",

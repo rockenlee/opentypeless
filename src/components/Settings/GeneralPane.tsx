@@ -14,7 +14,7 @@ import {
   updateMouseTriggers,
 } from '../../lib/tauri'
 import { TARGET_LANGUAGES } from '../../lib/constants'
-import { toast } from '../Toast'
+import { toast } from '../../lib/toast'
 import { SegmentedControl } from './shared/SegmentedControl'
 import { Toggle } from './shared/Toggle'
 import { FormField } from './shared/FormField'

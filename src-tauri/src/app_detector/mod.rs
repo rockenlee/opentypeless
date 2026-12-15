@@ -19,14 +19,14 @@ impl Default for AppContext {
     }
 }
 
-pub fn detect_current_app() -> AppContext {
+pub async fn detect_current_app() -> AppContext {
     #[cfg(target_os = "windows")]
     {
         windows_detect()
     }
     #[cfg(target_os = "macos")]
     {
-        macos_detect()
+        macos_detect().await
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
@@ -35,43 +35,40 @@ pub fn detect_current_app() -> AppContext {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_detect() -> AppContext {
-    use std::process::Command;
-
-    let app_name = Command::new("osascript")
-        .args([
-            "-e",
-            r#"tell application "System Events" to get name of first application process whose frontmost is true"#,
-        ])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-
-    let window_title = Command::new("osascript")
-        .args([
-            "-e",
-            r#"tell application "System Events"
+async fn macos_detect() -> AppContext {
+    // One snapshot for both fields, so a focus change between queries cannot
+    // pair the wrong window title with the app. Drop kills a hung osascript.
+    let mut command = tokio::process::Command::new("osascript");
+    command.kill_on_drop(true).args([
+        "-e",
+        r#"tell application "System Events"
             set frontApp to first application process whose frontmost is true
+            set appName to name of frontApp
             try
-                get name of front window of frontApp
+                set windowTitle to name of front window of frontApp
+                return appName & linefeed & windowTitle
             on error
-                return ""
+                return appName
             end try
         end tell"#,
-        ])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-
-    let app_type = classify_app(&app_name);
+    ]);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(2), command.output()).await;
+    let stdout = match output {
+        Ok(Ok(output)) if output.status.success() => output.stdout,
+        _ => {
+            tracing::warn!("Foreground app detection failed or timed out");
+            return AppContext::default();
+        }
+    };
+    let snapshot = String::from_utf8_lossy(&stdout);
+    let (app_name, title) = snapshot
+        .trim()
+        .split_once('\n')
+        .unwrap_or((snapshot.trim(), ""));
     AppContext {
-        app_name,
-        window_title,
-        app_type,
+        app_name: app_name.to_string(),
+        window_title: title.trim().to_string(),
+        app_type: classify_app(app_name),
     }
 }
 

@@ -10,7 +10,7 @@ import { AgentPane } from './AgentPane'
 import { DictionaryPane } from './DictionaryPane'
 import { ScenesPane } from './ScenesPane'
 import { AboutPane } from './AboutPane'
-import { DirtyBar, useDirtyConfig } from './shared/DirtyBar'
+import { DirtyBar } from './shared/DirtyBar'
 
 const paneTitleKeys: Record<PaneId, string> = {
   general: 'settings.general',
@@ -26,7 +26,6 @@ export function Settings() {
   const [activePane, setActivePane] = useState<PaneId>('general')
   const config = useAppStore((s) => s.config)
   const setSavedConfig = useAppStore((s) => s.setSavedConfig)
-  const isDirty = useDirtyConfig()
   const { t } = useTranslation()
 
   // Snapshot config when settings opens
@@ -72,7 +71,9 @@ export function Settings() {
       </div>
 
       {/* Dirty bar */}
-      <AnimatePresence>{isDirty && <DirtyBar />}</AnimatePresence>
+      <AnimatePresence>
+        <DirtyBar />
+      </AnimatePresence>
     </div>
   )
 }

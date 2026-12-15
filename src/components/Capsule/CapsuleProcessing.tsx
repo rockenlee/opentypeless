@@ -5,14 +5,17 @@ import { abortRecording } from '../../lib/tauri'
 import { useAppStore } from '../../stores/appStore'
 
 export function CapsuleProcessing() {
+  const preparing = useAppStore((s) => s.pipelineState === 'preparing')
   const partialTranscript = useAppStore((s) => s.partialTranscript)
   const editSelection = useAppStore((s) => s.editSelection)
   const reduced = useReducedMotion()
   const { t } = useTranslation()
 
-  const displayText = editSelection.active
-    ? t('editSelection.badge')
-    : partialTranscript || 'Transcribing...'
+  const displayText = preparing
+    ? t('capsule.preparing')
+    : editSelection.active
+      ? t('editSelection.badge')
+      : partialTranscript || t('capsule.transcribing')
 
   const handleCancel = async (e: React.MouseEvent) => {
     e.stopPropagation()
@@ -43,6 +46,8 @@ export function CapsuleProcessing() {
         />
       </p>
       <button
+        onPointerDown={(e) => e.stopPropagation()}
+        onPointerUp={(e) => e.stopPropagation()}
         onClick={handleCancel}
         aria-label="Cancel processing"
         className="flex-shrink-0 p-1 rounded-full text-white/70 hover:text-white hover:bg-white/15 transition-colors bg-transparent border-none cursor-pointer"

@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { Trash2, Plus, Upload } from 'lucide-react'
 import { useAppStore } from '../../stores/appStore'
 import { addDictionaryEntry, removeDictionaryEntry, getDictionary } from '../../lib/tauri'
-import { toast } from '../Toast'
+import { toast } from '../../lib/toast'
 import { BulkImportDialog } from './BulkImportDialog'
 
 export function DictionaryPane() {

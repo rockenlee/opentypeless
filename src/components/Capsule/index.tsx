@@ -13,6 +13,10 @@ import { CapsuleContextMenu } from './CapsuleContextMenu'
 
 const DRAG_THRESHOLD = 5
 
+function isInteractiveTarget(target: EventTarget | null): boolean {
+  return target instanceof Element && target.closest('button, [role="menuitem"]') !== null
+}
+
 function getCapsuleState(pipelineState: string, hasError: boolean) {
   if (hasError) return 'error'
   return pipelineState
@@ -36,7 +40,7 @@ export function Capsule() {
   const capsuleState = getCapsuleState(pipelineState, hasError)
 
   const handlePointerDown = useCallback((e: React.PointerEvent) => {
-    if (e.button !== 0) return
+    if (e.button !== 0 || isInteractiveTarget(e.target)) return
     dragStart.current = { x: e.clientX, y: e.clientY }
     isDragging.current = false
   }, [])
@@ -61,6 +65,10 @@ export function Capsule() {
   const handlePointerUp = useCallback(
     (e: React.PointerEvent) => {
       if (e.button !== 0) return
+      if (isInteractiveTarget(e.target)) {
+        dragStart.current = null
+        return
+      }
       if (isDragging.current) {
         isDragging.current = false
         dragStart.current = null
@@ -118,7 +126,9 @@ export function Capsule() {
           >
             {capsuleState === 'idle' && <CapsuleIdle />}
             {capsuleState === 'recording' && <CapsuleRecording />}
-            {capsuleState === 'transcribing' && <CapsuleProcessing />}
+            {(capsuleState === 'preparing' || capsuleState === 'transcribing') && (
+              <CapsuleProcessing />
+            )}
             {capsuleState === 'polishing' && <CapsulePolishing />}
             {capsuleState === 'outputting' && <CapsuleComplete />}
             {capsuleState === 'error' && <CapsuleError />}

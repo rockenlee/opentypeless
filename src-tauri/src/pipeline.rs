@@ -1,13 +1,18 @@
-use anyhow::Result;
+mod dictation;
+mod transcription;
+
+use anyhow::{Context, Result};
 #[cfg(not(target_os = "macos"))]
 use enigo::{Direction, Enigo, Key, Keyboard, Settings as EnigoSettings};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 use tauri::Emitter;
 use tauri::Manager;
 use tauri::{WebviewUrl, WebviewWindowBuilder};
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
+use tokio::time::timeout;
 
 use crate::agent::{self, AgentRequest};
 use crate::app_detector;
@@ -15,7 +20,7 @@ use crate::audio::{AudioCaptureHandle, AudioConfig};
 use crate::llm::{self, LlmConfig, PolishRequest};
 use crate::output::{self, OutputMode};
 use crate::storage;
-use crate::stt::{self, SttConfig, TranscriptEvent};
+use crate::stt::{self, SttConfig};
 use crate::SessionTokenStore;
 
 // ─── Timing constants ───
@@ -82,7 +87,7 @@ const EDIT_SELECTION_PASTE_SETTLE_MS: u64 = 220;
 /// Interval for polling audio volume during recording.
 const VOLUME_POLL_INTERVAL_MS: u64 = 50;
 /// Timeout for STT finalization after recording stops.
-const STT_FINALIZE_TIMEOUT_SECS: u64 = 120;
+const STT_FINALIZE_TIMEOUT_SECS: u64 = 70;
 
 static LAST_AGENT_RESULT: OnceLock<Arc<Mutex<Option<String>>>> = OnceLock::new();
 
@@ -145,6 +150,7 @@ pub fn show_agent_result_window(app_handle: &tauri::AppHandle, response: String)
 #[serde(rename_all = "snake_case")]
 pub enum PipelineState {
     Idle,
+    Preparing,
     Recording,
     Transcribing,
     Polishing,
@@ -152,9 +158,14 @@ pub enum PipelineState {
 }
 
 impl PipelineState {
+    pub fn can_stop(self) -> bool {
+        matches!(self, Self::Preparing | Self::Recording)
+    }
+
     fn as_u8(self) -> u8 {
         match self {
             Self::Idle => 0,
+            Self::Preparing => 5,
             Self::Recording => 1,
             Self::Transcribing => 2,
             Self::Polishing => 3,
@@ -168,71 +179,97 @@ impl PipelineState {
             2 => Self::Transcribing,
             3 => Self::Polishing,
             4 => Self::Outputting,
+            5 => Self::Preparing,
             _ => Self::Idle,
         }
     }
 }
 
-/// Outcome of a `start()` attempt, so callers can tell whether THIS specific
-/// call actually began a recording — which a global `state == Recording` check
-/// cannot (another concurrent start may already hold Recording). Edit Selection
-/// mode is armed only on `Started`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StartOutcome {
-    /// This call won the Idle→Recording CAS and started a recording.
     Started,
-    /// The CAS was a no-op because the pipeline was already active — this call
-    /// started nothing.
     NoopAlreadyActive,
-    /// This call won the CAS but bailed before recording became active (missing
-    /// STT key, STT connect failure, audio failure, or abort during setup);
-    /// state has been reset to Idle.
     FailedBeforeRecording,
+}
+
+/// Never reuse a Notify across takes. A permit from a late stop would
+/// otherwise immediately finalize the next take before its first packet.
+struct SttFinalizer(Mutex<Option<Arc<Notify>>>);
+
+impl SttFinalizer {
+    fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    fn clear(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn arm(&self) -> Arc<Notify> {
+        let notify = Arc::new(Notify::new());
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(notify.clone());
+        notify
+    }
+
+    fn signal(&self) {
+        let notify = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(n) = notify {
+            n.notify_one();
+        }
+    }
+}
+
+/// Tokio detaches a task by default. A cancelled or timed-out take must also
+/// cancel any pending network request and foreground application lookup.
+struct ScopedTask<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for ScopedTask<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct Recording {
+    capture: AudioCaptureHandle,
+    transcript: ScopedTask<Result<String>>,
+    context: ScopedTask<app_detector::AppContext>,
+    config: storage::AppConfig,
+    dictionary: Vec<String>,
+    started: Instant,
+    wall_start: SystemTime,
+    edit_selection: bool,
+    agent: bool,
+}
+
+fn should_refresh_pool(last: SystemTime, now: SystemTime) -> bool {
+    !matches!(now.duration_since(last), Ok(elapsed) if elapsed < Duration::from_secs(300))
+}
+
+fn stale_recording(elapsed: Duration, wall: Duration, limit: Duration) -> bool {
+    let grace = Duration::from_secs(5);
+    wall > elapsed + grace || wall > limit + grace
+}
+
+impl Recording {
+    fn stale(&self) -> bool {
+        let limit = Duration::from_secs(u64::from(self.config.max_recording_seconds.max(1)));
+        self.wall_start
+            .elapsed()
+            .is_ok_and(|age| stale_recording(self.started.elapsed(), age, limit))
+    }
 }
 
 pub struct PipelineHandle {
     app_handle: tauri::AppHandle,
-    state: Arc<AtomicU8>,
-    audio_handle: Arc<Mutex<Option<AudioCaptureHandle>>>,
-    audio_volume: Arc<Mutex<f32>>,
-    accumulated_text: Arc<Mutex<String>>,
-    stt_done: Arc<Notify>,
-    /// Fired by stop()/abort() to tell the STT consume task to finalize. We
-    /// cannot depend on the audio channel closing: on macOS the cpal stream does
-    /// not reliably release its sender on drop, so the channel can stay open
-    /// forever and the consume loop would hang waiting for EOF (the "stuck on
-    /// Transcribing" bug).
-    finalize_stt: Arc<Notify>,
-    abort_flag: Arc<AtomicBool>,
-    /// Set by `start_for_agent()` so the upcoming stop() routes the transcript
-    /// through Hermes regardless of trigger-word prefix. Reset at the end of
-    /// stop() (so a subsequent normal start/stop is unaffected).
-    force_agent_mode: Arc<AtomicBool>,
-    /// Set by `start_for_edit_selection()` so the upcoming stop() treats the
-    /// transcript as an INSTRUCTION on the current selection and replaces the
-    /// selection in-place (Edit Selection mode). Reset (swapped) inside stop()
-    /// and in abort() so normal dictation is never affected.
-    force_edit_selection_mode: Arc<AtomicBool>,
-    preloaded_config: Arc<Mutex<Option<storage::AppConfig>>>,
-    preloaded_app_ctx: Arc<Mutex<Option<app_detector::AppContext>>>,
-    preloaded_dictionary: Arc<Mutex<Option<Vec<String>>>>,
-    preloaded_selected_text: Arc<Mutex<Option<String>>>,
-    recording_start: Arc<Mutex<Option<std::time::Instant>>>,
-    /// Set by the STT task when transcription failed (connection/provider
-    /// error) so an empty transcript can be reported as a service failure
-    /// instead of blaming the user with "no speech detected".
-    stt_errored: Arc<AtomicBool>,
-    /// Set true by the STT consume loop when ANY audio chunk arrives from the
-    /// capture thread. Lets stop() tell a genuinely silent take (data flowed
-    /// but quiet) apart from a stuck mic (zero data — another app grabbed it
-    /// and this process's CoreAudio went dead; a fresh cpal stream doesn't
-    /// recover, only a process restart does).
-    audio_received: Arc<AtomicBool>,
-    shared_client: reqwest::Client,
-    /// Serializes start()/stop() so that stop() waits for start() to finish
-    /// its setup before reading shared state (preloaded_config, audio_handle, etc.).
-    /// Without this, a quick press-release in hold mode causes stop() to run
-    /// while start() is still connecting to STT, finding empty fields.
+    state: AtomicU8,
+    generation: AtomicU64,
+    // Serializes publication/removal of one complete take with synchronous abort.
+    recording: Mutex<Option<Recording>>,
+    finalize_stt: SttFinalizer,
+    cancel: watch::Sender<bool>,
+    shared_client: Mutex<(SystemTime, reqwest::Client)>,
+    // Wait for setup on a quick key release. Abort wakes the current operation
+    // before the next start may reset cancellation or publish any events.
     pipeline_lock: tokio::sync::Mutex<()>,
 }
 
@@ -240,35 +277,58 @@ impl PipelineHandle {
     pub fn new(app_handle: tauri::AppHandle) -> Self {
         Self {
             app_handle,
-            state: Arc::new(AtomicU8::new(PipelineState::Idle.as_u8())),
-            audio_handle: Arc::new(Mutex::new(None)),
-            audio_volume: Arc::new(Mutex::new(0.0)),
-            accumulated_text: Arc::new(Mutex::new(String::new())),
-            stt_done: Arc::new(Notify::new()),
-            finalize_stt: Arc::new(Notify::new()),
-            abort_flag: Arc::new(AtomicBool::new(false)),
-            force_agent_mode: Arc::new(AtomicBool::new(false)),
-            force_edit_selection_mode: Arc::new(AtomicBool::new(false)),
-            preloaded_config: Arc::new(Mutex::new(None)),
-            preloaded_app_ctx: Arc::new(Mutex::new(None)),
-            preloaded_dictionary: Arc::new(Mutex::new(None)),
-            preloaded_selected_text: Arc::new(Mutex::new(None)),
-            recording_start: Arc::new(Mutex::new(None)),
-            stt_errored: Arc::new(AtomicBool::new(false)),
-            audio_received: Arc::new(AtomicBool::new(false)),
-            shared_client: reqwest::Client::new(),
+            state: AtomicU8::new(PipelineState::Idle.as_u8()),
+            generation: AtomicU64::new(0),
+            recording: Mutex::new(None),
+            finalize_stt: SttFinalizer::new(),
+            cancel: watch::channel(false).0,
+            shared_client: Mutex::new((SystemTime::now(), Self::new_client())),
             pipeline_lock: tokio::sync::Mutex::new(()),
         }
     }
 
+    fn new_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .pool_idle_timeout(Duration::from_secs(30))
+            .build()
+            .unwrap_or_default()
+    }
+
+    fn client(&self) -> reqwest::Client {
+        let mut pool = self.shared_client.lock().unwrap_or_else(|e| e.into_inner());
+        // Monotonic timers may pause during sleep. Check wall time as well,
+        // without periodic wakeups, health requests or retrying a paid POST.
+        let now = SystemTime::now();
+        if should_refresh_pool(pool.0, now) {
+            pool.1 = Self::new_client();
+            tracing::info!("Refreshed HTTP client after inactivity");
+        }
+        pool.0 = now;
+        pool.1.clone()
+    }
+
+    fn cancelled(&self) -> bool {
+        *self.cancel.borrow()
+    }
+
     fn set_state(&self, new_state: PipelineState) {
-        self.state.store(new_state.as_u8(), Ordering::SeqCst);
+        let _slot = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.cancelled() {
+            self.state.store(new_state.as_u8(), Ordering::SeqCst);
+            self.emit_state_effects(new_state);
+        }
+    }
+
+    /// Emit UI/tray effects for a state that was already atomically published.
+    fn emit_state_effects(&self, new_state: PipelineState) {
         let _ = self.app_handle.emit("pipeline:state", new_state);
 
         // Update tray tooltip + menu to reflect pipeline state. Dispatched onto
         // the main thread (never locking `tray` from this worker thread) — see
         // crate::update_tray for the deadlock this avoids.
         let tooltip = match new_state {
+            PipelineState::Preparing => "OpenTypeless - Preparing microphone...",
             PipelineState::Recording => "OpenTypeless - Recording...",
             PipelineState::Transcribing => "OpenTypeless - Transcribing...",
             PipelineState::Polishing => "OpenTypeless - Polishing...",
@@ -312,50 +372,23 @@ impl PipelineHandle {
         PipelineState::from_u8(self.state.load(Ordering::SeqCst))
     }
 
-    /// Immediately abort the pipeline regardless of current state.
-    /// Stops audio capture, forces state to Idle, and signals any
-    /// ongoing stop() to exit early via abort_flag.
+    /// Abort must also work while start or stop is awaiting the driver/network.
     pub fn abort(&self) {
-        tracing::info!(
-            "Pipeline abort requested (current state: {:?})",
-            self.current_state()
-        );
-
-        // Set abort flag so any running stop() exits early
-        self.abort_flag.store(true, Ordering::SeqCst);
-
-        // Stop audio capture, then signal the STT task to finalize. abort_flag is
-        // already set above, so the task discards the take instead of transcribing.
-        {
-            let mut handle = self.audio_handle.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref mut h) = *handle {
-                h.stop();
-            }
-            *handle = None;
+        let mut slot = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+        if self.current_state() == PipelineState::Idle {
+            return;
         }
-        self.finalize_stt.notify_one();
-
-        // Recording aborted — resume any media we paused on start.
-        crate::media::resume_local_media();
-
-        // Unblock stop() if it's waiting on stt_done.notified()
-        self.stt_done.notify_one();
-
-        // Clear accumulated text
-        self.accumulated_text
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-
-        // Reset force_agent so a subsequent normal start() isn't poisoned by
-        // a previously-armed agent recording that got aborted before stop().
-        self.force_agent_mode.store(false, Ordering::SeqCst);
-        // Same for edit-selection mode.
-        self.force_edit_selection_mode
-            .store(false, Ordering::SeqCst);
-
-        // Force state to Idle — emits pipeline:state event to sync frontend
-        self.set_state(PipelineState::Idle);
+        self.cancel.send_replace(true);
+        self.finalize_stt.clear();
+        if let Some(take) = slot.take() {
+            take.transcript.0.abort();
+            drop(take);
+            crate::media::resume_local_media();
+        }
+        self.state
+            .store(PipelineState::Idle.as_u8(), Ordering::SeqCst);
+        self.emit_state_effects(PipelineState::Idle);
+        tracing::info!("Recording cancelled");
     }
 
     /// Capture selected text from the foreground app by simulating Ctrl+C / Cmd+C.
@@ -477,8 +510,10 @@ impl PipelineHandle {
     /// prefix. The whole transcript becomes the agent prompt. Use this when
     /// the user explicitly invokes the agent (via dedicated hotkey).
     pub async fn start_for_agent(&self) -> Result<()> {
-        self.force_agent_mode.store(true, Ordering::SeqCst);
-        self.start().await
+        // Arm this mode only after this call wins Idle -> Recording and
+        // completes setup. Arming before start() could leak the flag when
+        // setup failed, routing the next ordinary recording to the agent.
+        self.start_and_report(false, true).await.map(|_| ())
     }
 
     /// Start a recording that, on stop(), applies the transcript as an
@@ -487,478 +522,265 @@ impl PipelineHandle {
     /// the `selected_text_enabled` setting because the user explicitly invoked
     /// this mode via its dedicated hotkey.
     pub async fn start_for_edit_selection(&self) -> Result<()> {
-        // Arm Edit Selection INSIDE start_and_report, under pipeline_lock, and
-        // only after the Idle→Recording CAS has won and setup fully succeeded.
-        // Arming in this caller (after the lock was released) raced two ways:
-        //   * a concurrent abort() (which takes NO lock) could reset the flag and
-        //     then be clobbered by a late store(true) here — leaking Edit
-        //     Selection into the NEXT recording; and
-        //   * a concurrent stop() could acquire the freed lock and swap the flag
-        //     to false before this store ran — silently dropping the edit and
-        //     routing the instruction to normal dictation.
-        // Passing the intent down makes the arm atomic with the CAS: stop() can't
-        // take the lock until we return, and only the `Started` path arms.
-        self.start_and_report(true).await.map(|_| ())
+        self.start_and_report(true, false).await.map(|_| ())
     }
 
     pub async fn start(&self) -> Result<()> {
-        self.start_and_report(false).await.map(|_| ())
+        self.start_and_report(false, false).await.map(|_| ())
     }
 
-    /// Same as `start()` but reports whether THIS call actually began a
-    /// recording (see `StartOutcome`). `arm_edit_selection` requests Edit
-    /// Selection mode: the flag is set (and `edit_selection:active` emitted)
-    /// atomically under `pipeline_lock` on the `Started` path only — never on a
-    /// CAS no-op or a pre-recording failure, so it can't leak into another
-    /// recording this call did not start.
-    async fn start_and_report(&self, arm_edit_selection: bool) -> Result<StartOutcome> {
-        // Hold pipeline_lock for the entire setup so stop() cannot read
-        // partially-initialised state (preloaded_config, audio_handle, etc.).
-        let _guard = self.pipeline_lock.lock().await;
-
-        // Reset abort flag for new recording
-        self.abort_flag.store(false, Ordering::SeqCst);
-        self.stt_errored.store(false, Ordering::SeqCst);
-        // Track whether the capture thread delivers ANY audio this take, so
-        // stop() can tell a stuck mic (zero chunks) from a silent take.
-        self.audio_received.store(false, Ordering::SeqCst);
-
-        // Atomic CAS: only one caller can transition Idle → Recording. A failed
-        // CAS means another start already holds the pipeline — this call started
-        // nothing, so it must NOT arm any per-recording mode.
-        if self
-            .state
-            .compare_exchange(
-                PipelineState::Idle.as_u8(),
-                PipelineState::Recording.as_u8(),
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            )
-            .is_err()
-        {
+    /// Publish the take and its routing mode together, after setup succeeds.
+    async fn start_and_report(
+        &self,
+        arm_edit_selection: bool,
+        arm_agent: bool,
+    ) -> Result<StartOutcome> {
+        if self.current_state() != PipelineState::Idle {
             return Ok(StartOutcome::NoopAlreadyActive);
         }
-        // Route through set_state so the recording capsule is actually shown
-        // (and the tray updated) — emitting pipeline:state directly here used to
-        // bypass set_state's capsule show/hide, which is why the capsule stayed
-        // invisible the whole time we were recording.
-        self.set_state(PipelineState::Recording);
-        crate::sfx::play_cue("Pop"); // activation cue when recording starts
+        let _guard = self.pipeline_lock.lock().await;
+        let generation = {
+            let _slot = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+            if self.current_state() != PipelineState::Idle {
+                return Ok(StartOutcome::NoopAlreadyActive);
+            }
+            self.cancel.send_replace(false);
+            self.finalize_stt.clear();
+            let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+            // Reserve the take for stop/abort, but don't signal readiness until
+            // cpal has actually queued the first packet (including silence).
+            self.state
+                .store(PipelineState::Preparing.as_u8(), Ordering::SeqCst);
+            generation
+        };
 
-        // Clear accumulated text
-        self.accumulated_text
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-
-        // P0-2: Load config BEFORE starting audio capture — fail fast on missing API key
-        let config_data = self.load_config().await;
-        *self
-            .preloaded_config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(config_data.clone());
-        *self
-            .preloaded_app_ctx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(app_detector::detect_current_app());
-        let dict_words = self
-            .app_handle
-            .state::<storage::DictionaryStore>()
-            .words()
-            .await;
-        *self
-            .preloaded_dictionary
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(dict_words);
-
-        tracing::debug!(
-            "Pipeline using config: stt_provider={}, stt_key_len={}, stt_lang={}",
-            config_data.stt_provider,
-            config_data.stt_api_key.len(),
-            config_data.stt_language
-        );
-
-        // Pause locally-playing music / video so the mic doesn't pick it up.
-        // Best-effort, non-blocking (spawns its own thread internally), only
-        // targets apps with AppleScript player-state support.
-        if config_data.auto_pause_media {
-            crate::media::pause_local_media();
-        }
-
-        // Guard: empty API key — bail before starting audio (skip for cloud provider)
-        if config_data.stt_api_key.is_empty() && config_data.stt_provider != "cloud" {
-            let _ = self.app_handle.emit(
-                "pipeline:error",
-                "STT API key is not configured. Please set it in Settings → Speech Recognition.",
-            );
-            *self
-                .preloaded_config
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-            *self
-                .preloaded_app_ctx
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-            *self
-                .preloaded_dictionary
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-            self.set_state(PipelineState::Idle);
+        let mut cancel = self.cancel.subscribe();
+        let setup_start = Instant::now();
+        let setup = self.prepare_recording(arm_edit_selection, arm_agent);
+        tokio::pin!(setup);
+        let result = tokio::select! {
+            biased;
+            _ = cancel.wait_for(|aborted| *aborted) => return Ok(StartOutcome::FailedBeforeRecording),
+            result = async {
+                // Avoid flashing a spinner on a warm start. Keep the cancel
+                // control available when the device or connection needs longer.
+                match timeout(Duration::from_millis(350), &mut setup).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        self.set_state(PipelineState::Preparing);
+                        setup.await
+                    }
+                }
+            } => result,
+        };
+        let mut slot = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cancelled() {
             return Ok(StartOutcome::FailedBeforeRecording);
         }
-
-        // P0-3: Pre-connect STT provider before spawning task
-        let stt_api_key = if config_data.stt_provider == "cloud" {
-            self.app_handle
-                .state::<SessionTokenStore>()
-                .0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-        } else {
-            config_data.stt_api_key.clone()
-        };
-
-        let stt_hotwords = self
-            .preloaded_dictionary
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .unwrap_or_default();
-
-        let stt_config = SttConfig {
-            api_key: stt_api_key,
-            language: if config_data.stt_language == "multi" {
-                None
-            } else {
-                Some(config_data.stt_language.clone())
-            },
-            smart_format: true,
-            sample_rate: 16000,
-            hotwords: stt_hotwords,
-        };
-
-        let mut provider =
-            stt::create_provider(&config_data.stt_provider, Some(self.shared_client.clone()));
-        if let Err(e) = provider.connect(&stt_config).await {
-            tracing::error!("STT connect failed: {}", e);
-            let _ = self
-                .app_handle
-                .emit("pipeline:error", format!("STT connection failed: {e}"));
-            *self
-                .preloaded_config
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-            *self
-                .preloaded_app_ctx
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-            *self
-                .preloaded_dictionary
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-            self.set_state(PipelineState::Idle);
-            return Ok(StartOutcome::FailedBeforeRecording);
-        }
-
-        // Start audio capture on dedicated thread
-        let config = AudioConfig {
-            preferred_input_device: config_data.preferred_input_device.clone(),
-            ..AudioConfig::default()
-        };
-        let (handle, mut audio_rx) = match AudioCaptureHandle::start(config) {
-            Ok(result) => result,
+        let take = match result {
+            Ok(take) => take,
             Err(e) => {
-                tracing::error!("Audio capture failed: {}", e);
-                let _ = self
-                    .app_handle
-                    .emit("pipeline:error", format!("Audio capture failed: {e}"));
-                *self
-                    .preloaded_config
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
-                *self
-                    .preloaded_app_ctx
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
-                *self
-                    .preloaded_dictionary
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
-                self.set_state(PipelineState::Idle);
+                self.finalize_stt.clear();
+                tracing::error!("Recording setup failed: {e:#}");
+                let _ = self.app_handle.emit("pipeline:error", format!("{e:#}"));
+                self.state
+                    .store(PipelineState::Idle.as_u8(), Ordering::SeqCst);
+                self.emit_state_effects(PipelineState::Idle);
                 return Ok(StartOutcome::FailedBeforeRecording);
             }
         };
-
-        // Store the audio handle's volume reference.
-        // Check abort_flag first — if abort() was called while we were connecting
-        // to STT, don't store the handle (it would be orphaned with nobody to stop it).
-        if self.abort_flag.load(Ordering::SeqCst) {
-            tracing::info!("Pipeline aborted during setup, discarding audio capture");
-            // handle drops here, stopping the capture thread
-            self.set_state(PipelineState::Idle);
-            return Ok(StartOutcome::FailedBeforeRecording);
+        let max_seconds = take.config.max_recording_seconds;
+        if take.config.auto_pause_media {
+            crate::media::pause_local_media();
         }
-        let audio_vol = handle.get_volume();
-        *self.audio_volume.lock().unwrap_or_else(|e| e.into_inner()) = audio_vol;
-        *self.audio_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
-
-        *self
-            .recording_start
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
-
-        // Volume monitoring task
-        let app_handle = self.app_handle.clone();
-        let audio_handle_ref = self.audio_handle.clone();
-        let state_ref = self.state.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_millis(VOLUME_POLL_INTERVAL_MS)).await;
-                let current = PipelineState::from_u8(state_ref.load(Ordering::SeqCst));
-                if current != PipelineState::Recording {
-                    break;
-                }
-                let vol = audio_handle_ref
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .map(|h| h.get_volume())
-                    .unwrap_or(0.0);
-                let _ = app_handle.emit("audio:volume", vol);
-            }
-        });
-
-        // Selected text will be captured in stop() after hotkey is released,
-        // so Ctrl+C simulation won't conflict with held keys.
-        *self
-            .preloaded_selected_text
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-
-        // STT streaming task — provider is already connected
-        let app_handle = self.app_handle.clone();
-        let accumulated = self.accumulated_text.clone();
-        let stt_done = self.stt_done.clone();
-        let finalize_stt = self.finalize_stt.clone();
-        let abort_flag = self.abort_flag.clone();
-        let stt_errored = self.stt_errored.clone();
-        let audio_received = self.audio_received.clone();
-
-        tokio::spawn(async move {
-            // Forward audio to STT until EITHER the audio channel closes (clean
-            // EOF) OR stop()/abort() fires finalize_stt. Relying on the channel
-            // closing alone is NOT safe: on macOS the cpal stream may not release
-            // its sender on drop, so the channel can stay open forever — without
-            // finalize_stt the loop would hang and the pipeline would be stuck on
-            // "Transcribing" forever.
-            loop {
-                tokio::select! {
-                    chunk = audio_rx.recv() => {
-                        match chunk {
-                            Some(data) => {
-                                audio_received.store(true, Ordering::Relaxed);
-                                let _ = provider.send_audio(&data).await;
-                            }
-                            // Audio channel closed (clean EOF).
-                            None => break,
-                        }
-                    }
-                    _ = finalize_stt.notified() => {
-                        // Explicit stop/abort signal: drain whatever real audio is
-                        // still buffered, then stop reading and finalize.
-                        while let Ok(data) = audio_rx.try_recv() {
-                            audio_received.store(true, Ordering::Relaxed);
-                            let _ = provider.send_audio(&data).await;
-                        }
-                        break;
-                    }
-                    transcript = provider.recv_transcript() => {
-                        match transcript {
-                            Ok(Some(TranscriptEvent::Partial { text })) => {
-                                let _ = app_handle.emit("stt:partial", &text);
-                            }
-                            Ok(Some(TranscriptEvent::Final { text, .. })) => {
-                                let mut acc = accumulated.lock().unwrap_or_else(|e| e.into_inner());
-                                acc.push_str(&text);
-                                acc.push(' ');
-                                let current = acc.clone();
-                                drop(acc);
-                                let _ = app_handle.emit("stt:final", &current);
-                            }
-                            Ok(Some(TranscriptEvent::Error { message })) => {
-                                tracing::error!("STT error: {}", message);
-                                stt_errored.store(true, Ordering::SeqCst);
-                                let _ = app_handle.emit("pipeline:error", format!("STT error: {message}"));
-                                break;
-                            }
-                            Err(e) => {
-                                tracing::error!("STT recv error: {}", e);
-                                stt_errored.store(true, Ordering::SeqCst);
-                                break;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-
-            // Finalize exactly once, however the loop exited — skipped on abort
-            // (abort discards the take). For batch providers (qwen-asr) this is
-            // where the transcription HTTP request actually happens.
-            if !abort_flag.load(Ordering::SeqCst) {
-                match provider.disconnect().await {
-                    Ok(Some(text)) => {
-                        let mut acc = accumulated.lock().unwrap_or_else(|e| e.into_inner());
-                        acc.push_str(&text);
-                        let current = acc.clone();
-                        drop(acc);
-                        let _ = app_handle.emit("stt:final", &current);
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        tracing::error!("STT disconnect error: {}", e);
-                        stt_errored.store(true, Ordering::SeqCst);
-                        let _ = app_handle.emit("pipeline:error", format!("STT error: {e}"));
-                    }
-                }
-            }
-
-            // Signal that STT processing is complete
-            stt_done.notify_one();
-        });
-
-        // Arm Edit Selection mode now that the recording is fully set up, while
-        // still holding pipeline_lock. Doing it here (not in the caller after the
-        // lock drops) makes arming atomic with the CAS: a concurrent stop() can't
-        // acquire the lock to swap the flag until we return, and a concurrent
-        // abort() ordered after this correctly wins (there is no late store to
-        // clobber it). Only reached on the `Started` path — every early return
-        // above (CAS no-op / pre-recording failure) skips it.
+        *slot = Some(take);
+        self.state
+            .store(PipelineState::Recording.as_u8(), Ordering::SeqCst);
+        self.emit_state_effects(PipelineState::Recording);
         if arm_edit_selection {
-            self.force_edit_selection_mode.store(true, Ordering::SeqCst);
-            // Tell the UI we're in Edit Selection mode from the moment recording
-            // starts, so the capsule shows "editing selection" instead of looking
-            // identical to normal dictation. Size is emitted later, once the
-            // selection is captured at stop().
             let _ = self.app_handle.emit(
                 "edit_selection:active",
                 serde_json::json!({ "active": true }),
             );
         }
-
+        crate::sfx::play_cue("Pop");
+        tracing::info!(
+            "Recording ready after {}ms",
+            setup_start.elapsed().as_millis()
+        );
+        self.monitor_recording(generation, max_seconds);
         Ok(StartOutcome::Started)
     }
 
-    pub async fn stop(&self) -> Result<()> {
-        // Acquire pipeline_lock so we wait for start() to finish its setup
-        // (load_config, connect STT, start audio) before reading shared state.
-        // Released before the long stt_done wait so start() isn't blocked 120s.
-        let guard = self.pipeline_lock.lock().await;
-
-        // Atomic CAS: only one caller can transition Recording → Transcribing
-        if self
-            .state
-            .compare_exchange(
-                PipelineState::Recording.as_u8(),
-                PipelineState::Transcribing.as_u8(),
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            )
-            .is_err()
-        {
-            return Ok(());
-        }
-        let _ = self
+    async fn prepare_recording(&self, edit_selection: bool, agent: bool) -> Result<Recording> {
+        let config = self.load_config().await;
+        let api_key =
+            if config.stt_provider == "cloud" {
+                self.app_handle
+                    .state::<SessionTokenStore>()
+                    .0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            } else {
+                anyhow::ensure!(!config.stt_api_key.is_empty(),
+                "STT API key is not configured. Please set it in Settings → Speech Recognition.");
+                config.stt_api_key.clone()
+            };
+        let mut provider = stt::create_provider(&config.stt_provider, Some(self.client()))?;
+        let context = ScopedTask(tokio::spawn(app_detector::detect_current_app()));
+        let dictionary = self
             .app_handle
-            .emit("pipeline:state", PipelineState::Transcribing);
-        // Update tray for transcribing state (dispatched to the main thread).
-        crate::update_tray(
-            &self.app_handle,
-            Some("OpenTypeless - Transcribing...".to_string()),
-        );
-        crate::sfx::play_cue("Bottle"); // exit cue when recording stops
-
-        let stop_start = std::time::Instant::now();
-
-        // Capture selected text now — hotkey is released so Ctrl+C won't conflict.
-        // Small delay to ensure hotkey modifiers are fully released (especially in toggle mode).
-        let config_data = self
-            .preloaded_config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .unwrap_or_default();
-        // Edit Selection mode is armed by its dedicated hotkey. Read (and reset)
-        // it now so we can force selection capture below even when the passive
-        // `selected_text_enabled` setting is off. Swapping here also guarantees
-        // the flag never leaks into the next recording, even on early return.
-        let force_edit_selection = self.force_edit_selection_mode.swap(false, Ordering::SeqCst);
-        let selected_text = if config_data.selected_text_enabled || force_edit_selection {
-            tokio::time::sleep(std::time::Duration::from_millis(
-                SELECTED_TEXT_CAPTURE_DELAY_MS,
-            ))
+            .state::<storage::DictionaryStore>()
+            .words()
             .await;
+        let stt_config = SttConfig {
+            api_key,
+            language: (config.stt_language != "multi").then(|| config.stt_language.clone()),
+            hotwords: dictionary.clone(),
+            ..SttConfig::default()
+        };
+        timeout(Duration::from_secs(12), provider.connect(&stt_config))
+            .await
+            .context("STT connection timed out")?
+            .context("STT connection failed")?;
+        let (capture, audio) = AudioCaptureHandle::start(AudioConfig {
+            preferred_input_device: config.preferred_input_device.clone(),
+            ..AudioConfig::default()
+        })
+        .await
+        .context("Audio capture failed")?;
+        let app = self.app_handle.clone();
+        let transcript = ScopedTask(tokio::spawn(transcription::transcribe(
+            provider,
+            audio,
+            self.finalize_stt.arm(),
+            move |event, text| {
+                let _ = app.emit(event, text);
+            },
+        )));
+        Ok(Recording {
+            capture,
+            transcript,
+            context,
+            config,
+            dictionary,
+            started: Instant::now(),
+            wall_start: SystemTime::now(),
+            edit_selection,
+            agent,
+        })
+    }
+
+    /// The webview may be suspended. Own the deadline here and stop a failed
+    /// stream without waiting for another keypress. Never stop a newer take.
+    fn monitor_recording(&self, generation: u64, max_seconds: u32) {
+        let app = self.app_handle.clone();
+        let limit = Duration::from_secs(u64::from(max_seconds.max(1)));
+        tokio::spawn(async move {
+            let pipeline = app.state::<PipelineHandle>();
+            loop {
+                tokio::time::sleep(Duration::from_millis(VOLUME_POLL_INTERVAL_MS)).await;
+                let (volume, stop) = {
+                    let slot = pipeline.recording.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(take) = slot.as_ref() else { return };
+                    if pipeline.generation.load(Ordering::SeqCst) != generation {
+                        return;
+                    }
+                    let expired = take.started.elapsed() >= limit
+                        || take.wall_start.elapsed().is_ok_and(|age| age >= limit)
+                        || take.stale();
+                    (
+                        take.capture.get_volume(),
+                        expired || take.transcript.0.is_finished(),
+                    )
+                };
+                if stop {
+                    if let Err(e) = pipeline.stop_generation(generation).await {
+                        tracing::error!("Automatic recording stop failed: {e}");
+                    }
+                    return;
+                }
+                let _ = app.emit("audio:volume", volume);
+            }
+        });
+    }
+
+    pub async fn stop(&self) -> Result<()> {
+        let generation = {
+            let _slot = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.current_state().can_stop() {
+                return Ok(());
+            }
+            self.generation.load(Ordering::SeqCst)
+        };
+        self.stop_generation(generation).await
+    }
+
+    async fn stop_generation(&self, generation: u64) -> Result<()> {
+        let _guard = self.pipeline_lock.lock().await;
+        let take = {
+            let mut slot = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+            if self.generation.load(Ordering::SeqCst) != generation {
+                return Ok(());
+            }
+            let Some(mut take) = slot.take() else {
+                return Ok(());
+            };
+            if take.stale() {
+                // No delayed paste, selection capture, or agent command after sleep.
+                self.finalize_stt.clear();
+                drop(take);
+                crate::media::resume_local_media();
+                self.state
+                    .store(PipelineState::Idle.as_u8(), Ordering::SeqCst);
+                self.emit_state_effects(PipelineState::Idle);
+                tracing::warn!("Discarded a suspended recording");
+                return Ok(());
+            }
+            self.state
+                .store(PipelineState::Transcribing.as_u8(), Ordering::SeqCst);
+            self.finalize_stt.signal();
+            take.capture.stop();
+            crate::media::resume_local_media();
+            self.emit_state_effects(PipelineState::Transcribing);
+            crate::sfx::play_cue("Bottle");
+            take
+        };
+        let mut cancel = self.cancel.subscribe();
+        tokio::select! {
+            biased;
+            _ = cancel.wait_for(|aborted| *aborted) => Ok(()),
+            result = self.finish_recording(take) => result,
+        }
+    }
+
+    async fn finish_recording(&self, take: Recording) -> Result<()> {
+        let stop_start = Instant::now();
+        let Recording {
+            config,
+            dictionary: dictionary_words,
+            edit_selection: force_edit_selection,
+            agent: force_agent,
+            mut transcript,
+            mut context,
+            started,
+            ..
+        } = take;
+        let recording_duration = started.elapsed();
+        let duration_ms = Some(recording_duration.as_millis() as i64);
+        let selected_text = if config.selected_text_enabled || force_edit_selection {
+            tokio::time::sleep(Duration::from_millis(SELECTED_TEXT_CAPTURE_DELAY_MS)).await;
             tokio::task::block_in_place(|| self.capture_selected_text())
         } else {
             None
         };
-        tracing::info!(
-            "Selected text result: len={}",
-            selected_text.as_deref().map(|s| s.len()).unwrap_or(0)
-        );
-        *self
-            .preloaded_selected_text
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = selected_text;
-
-        // Stop audio capture, then explicitly signal the STT task to finalize.
-        // We can't rely on the audio channel closing: on macOS the cpal stream
-        // may not release its sender on drop, so the channel can stay open
-        // forever and the consume loop would hang on EOF.
-        {
-            let mut handle = self.audio_handle.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref mut h) = *handle {
-                h.stop();
-            }
-            *handle = None;
-        }
-        self.finalize_stt.notify_one();
-
-        // Recording is over — resume any media we paused on start.
-        crate::media::resume_local_media();
-
-        // P2-1: Pre-build LLM resources while waiting for STT
-        let preloaded_config = self
-            .preloaded_config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        let config = match preloaded_config {
-            Some(c) => c,
-            None => self.load_config().await,
-        };
-        let app_ctx = self
-            .preloaded_app_ctx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .unwrap_or_else(app_detector::detect_current_app);
-        let dictionary_words = self
-            .preloaded_dictionary
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
+        let app_ctx = timeout(Duration::from_millis(500), &mut context.0)
+            .await
+            .ok()
+            .and_then(Result::ok)
             .unwrap_or_default();
-        let selected_text = self
-            .preloaded_selected_text
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-
-        // All shared state has been taken — release the lock so a new start()
-        // isn't blocked by the long stt_done wait that follows.
-        drop(guard);
+        drop(context);
 
         // Always use batch output: keyboard mode uses output_text() after full LLM
         // response arrives. Streaming chunk-by-chunk clipboard paste was unreliable
@@ -988,131 +810,57 @@ impl PipelineHandle {
                 max_tokens: 4096,
                 temperature: 0.3,
             };
-            let provider =
-                llm::create_provider(&config.llm_provider, Some(self.shared_client.clone()));
+            let provider = llm::create_provider(&config.llm_provider, Some(self.client()));
             Some((llm_config, provider))
         } else {
             None
         };
 
-        // Wait for STT task to finish (handles both streaming and file-based providers)
-        // Timeout after 120s to support long recordings
-        let stt_done = self.stt_done.clone();
-        tokio::select! {
-            _ = stt_done.notified() => {
-                tracing::debug!("STT task completed");
-            }
-            _ = tokio::time::sleep(std::time::Duration::from_secs(STT_FINALIZE_TIMEOUT_SECS)) => {
-                tracing::warn!("STT task timed out after {}s, using accumulated text so far", STT_FINALIZE_TIMEOUT_SECS);
-            }
-        }
-
+        let completed = timeout(
+            Duration::from_secs(STT_FINALIZE_TIMEOUT_SECS),
+            &mut transcript.0,
+        )
+        .await
+        .context("Speech recognition timed out")
+        .and_then(|task| task.context("Speech recognition task stopped"))
+        .and_then(|result| result);
         let stt_elapsed = stop_start.elapsed();
-        tracing::info!(
-            "[Pipeline Timing] STT finalize: {}ms",
-            stt_elapsed.as_millis()
-        );
-
-        // Check if pipeline was aborted while waiting for STT
-        if self.abort_flag.load(Ordering::SeqCst) {
-            tracing::info!("Pipeline aborted after STT wait, skipping LLM and output");
+        if self.cancelled() {
             return Ok(());
         }
-
-        let raw_text = self
-            .accumulated_text
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .trim()
-            .to_string();
-
-        if raw_text.is_empty() {
-            // If the recording was extremely short (e.g. user double-tapped the hotkey
-            // or accidentally clicked the capsule twice), treat it as a misfire and
-            // silently return to Idle instead of yelling "No speech detected" at them.
-            let recording_duration = self
-                .recording_start
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .map(|t| t.elapsed());
-            let was_a_misfire = recording_duration
-                .map(|d| d < std::time::Duration::from_millis(500))
-                .unwrap_or(false);
-            if !was_a_misfire {
-                if !self.audio_received.load(Ordering::SeqCst) {
-                    // Long enough to expect audio, yet the capture thread delivered
-                    // ZERO chunks: the mic is stuck (another app grabbed it and this
-                    // process's audio went dead — a fresh cpal stream won't recover,
-                    // only a process restart does). Auto-restart to recover; the
-                    // marker-file guard inside turns a persistent grab into a clear
-                    // error instead of a restart loop.
-                    self.recover_stuck_mic();
-                    *self
-                        .recording_start
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = None;
-                    self.set_state(PipelineState::Idle);
-                    return Ok(());
-                }
-                // Distinguish "the speech service failed" (network down, provider
-                // error) from "nothing was said" — an outage used to surface as
-                // "no speech detected", blaming the user for a dead connection.
-                let stt_failed = self.stt_errored.load(Ordering::SeqCst);
-                if force_edit_selection {
-                    // Edit Selection must stay in its own, localized failure lane —
-                    // never fall back to the normal dictation English error.
-                    let code = if stt_failed {
-                        "stt_failed"
+        let raw_text = match completed {
+            Ok(text) if !text.is_empty() => text,
+            Ok(_) => {
+                if recording_duration >= Duration::from_millis(500) {
+                    if force_edit_selection {
+                        self.emit_edit_result("fail", "no_speech", "");
                     } else {
-                        "no_speech"
-                    };
-                    self.emit_edit_result("fail", code, "");
-                } else if stt_failed {
-                    let _ = self.app_handle.emit(
-                        "pipeline:error",
-                        "Speech recognition failed — check your network connection and try again.",
-                    );
-                } else {
-                    let _ = self
-                        .app_handle
-                        .emit("pipeline:error", "No speech detected. Please try again.");
+                        let _ = self
+                            .app_handle
+                            .emit("pipeline:error", "No speech detected. Please try again.");
+                    }
                 }
-            } else {
-                tracing::info!(
-                    "Recording too short ({:?}) — treating as misfire, no error",
-                    recording_duration
-                );
+                self.set_state(PipelineState::Idle);
+                return Ok(());
             }
-            // Clear recording_start so the next start() gets a fresh instant
-            *self
-                .recording_start
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-            self.set_state(PipelineState::Idle);
-            return Ok(());
-        }
+            Err(e) => {
+                tracing::warn!("Recording failed: {e:#}");
+                if force_edit_selection {
+                    self.emit_edit_result("fail", "stt_failed", "");
+                } else {
+                    let _ = self.app_handle.emit("pipeline:error", format!("{e}"));
+                }
+                self.set_state(PipelineState::Idle);
+                return Ok(());
+            }
+        };
 
         let mut final_text;
         let llm_elapsed;
         let mut agent_response: Option<String> = None;
 
-        // Route explicit agent commands before the normal dictation polish path.
-        // Two ways to land on Hermes:
-        //   1. User pressed the dedicated agent hotkey → `force_agent_mode` is
-        //      set, the WHOLE transcript becomes the agent prompt (no prefix
-        //      stripping). This bypasses STT mishearing of "Hermes"/"agent".
-        //   2. Transcript starts with a trigger word like "hermes" / "agent" /
-        //      "ask hermes" / "ask agent" — strip the prefix and use the rest.
-        //
-        // `force_agent_mode` is `swap`-ped so the flag is auto-reset for the
-        // next recording, even if we abort early below.
-        let force_agent = self.force_agent_mode.swap(false, Ordering::SeqCst);
         let hermes_prompt = if force_agent {
-            if raw_text.is_empty() {
-                None
-            } else {
-                Some(raw_text.clone())
-            }
+            Some(raw_text.clone())
         } else if config.agent_enabled {
             agent::parse_agent_prompt(&raw_text)
         } else {
@@ -1121,7 +869,7 @@ impl PipelineHandle {
 
         // Polish with LLM (resources already pre-built), or run Hermes when requested.
         // Check abort before entering LLM/agent and output
-        if self.abort_flag.load(Ordering::SeqCst) {
+        if self.cancelled() {
             tracing::info!("Pipeline aborted before LLM/agent/output");
             return Ok(());
         }
@@ -1136,6 +884,16 @@ impl PipelineHandle {
                 .run_edit_selection(&raw_text, selected_text, &app_ctx, &config, pre_llm)
                 .await;
         }
+
+        // Keep the original transcript in history. Instructions and translations
+        // are free to intentionally change the content of technical identifiers.
+        let ordinary =
+            hermes_prompt.is_none() && selected_text.is_none() && !config.translate_enabled;
+        let dictation_text = if ordinary {
+            dictation::normalize(&raw_text, pre_llm.is_some(), &dictionary_words)
+        } else {
+            raw_text.clone()
+        };
 
         if let Some(prompt) = hermes_prompt {
             self.set_state(PipelineState::Polishing);
@@ -1154,7 +912,7 @@ impl PipelineHandle {
 
             match agent::run_agent(request).await {
                 Ok(response) => {
-                    if self.abort_flag.load(Ordering::SeqCst) {
+                    if self.cancelled() {
                         tracing::info!("Pipeline aborted after agent response, skipping output");
                         return Ok(());
                     }
@@ -1205,7 +963,7 @@ impl PipelineHandle {
             });
 
             let req = PolishRequest {
-                raw_text: raw_text.clone(),
+                raw_text: dictation_text.clone(),
                 app_type: app_ctx.app_type,
                 dictionary: dictionary_words,
                 translate_enabled: config.translate_enabled,
@@ -1217,21 +975,17 @@ impl PipelineHandle {
             match provider.polish(&llm_config, &req, Some(&on_chunk)).await {
                 Ok(response) => {
                     // Check abort after LLM returns — skip output if cancelled during polish
-                    if self.abort_flag.load(Ordering::SeqCst) {
+                    if self.cancelled() {
                         tracing::info!("Pipeline aborted after LLM polish, skipping output");
                         return Ok(());
                     }
                     final_text = response.polished_text;
-                    // LLM polish can come back empty — the model returns no content
-                    // for a short/garbled take, or the streaming reply carries
-                    // neither content nor reasoning_content. Outputting "" looks
-                    // exactly like "nothing happened" (the user's complaint). Fall
-                    // back to the raw transcript so a recording always lands text.
-                    if final_text.trim().is_empty() {
-                        tracing::warn!(
-                            "LLM polish returned empty — falling back to raw transcript"
-                        );
-                        final_text = raw_text.clone();
+                    if final_text.trim().is_empty()
+                        || (ordinary
+                            && !dictation::preserves_technical_tokens(&dictation_text, &final_text))
+                    {
+                        tracing::warn!("Polishing returned empty or altered technical tokens");
+                        final_text = dictation_text;
                     }
                     llm_elapsed = llm_start.elapsed();
 
@@ -1247,12 +1001,12 @@ impl PipelineHandle {
                 }
                 Err(e) => {
                     // Check abort after LLM error — skip fallback output if cancelled
-                    if self.abort_flag.load(Ordering::SeqCst) {
+                    if self.cancelled() {
                         tracing::info!("Pipeline aborted after LLM error, skipping output");
                         return Ok(());
                     }
                     tracing::error!("LLM polish failed: {}, outputting raw text", e);
-                    final_text = raw_text.clone();
+                    final_text = dictation_text;
                     llm_elapsed = llm_start.elapsed();
 
                     let _ = self
@@ -1276,7 +1030,7 @@ impl PipelineHandle {
             );
         } else {
             llm_elapsed = std::time::Duration::ZERO;
-            final_text = raw_text.clone();
+            final_text = dictation_text;
             if let Err(e) = self
                 .output_text(&final_text, &app_ctx.app_name, &config)
                 .await
@@ -1289,14 +1043,6 @@ impl PipelineHandle {
         }
 
         let total_elapsed = stop_start.elapsed();
-
-        // Compute recording duration
-        let duration_ms = self
-            .recording_start
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .map(|start| start.elapsed().as_millis() as i64);
 
         tracing::info!(
             "[Pipeline Timing] Total stop(): {}ms (STT: {}ms, LLM: {}ms, Output+Save: {}ms)",
@@ -1350,6 +1096,9 @@ impl PipelineHandle {
         config: &storage::AppConfig,
     ) -> Result<()> {
         self.set_state(PipelineState::Outputting);
+        if self.cancelled() {
+            return Ok(());
+        }
 
         let mode = if config.output_mode != "keyboard" {
             OutputMode::Clipboard
@@ -1477,7 +1226,7 @@ impl PipelineHandle {
             }
         }
 
-        if self.abort_flag.load(Ordering::SeqCst) {
+        if self.cancelled() {
             tracing::info!("Edit Selection aborted after LLM, skipping replace");
             self.set_state(PipelineState::Idle);
             return Ok(());
@@ -1526,7 +1275,7 @@ impl PipelineHandle {
         // Re-detect the foreground app. If focus moved away from the app we
         // captured the selection from, a blind paste would land in the wrong
         // place — fall back to the clipboard instead.
-        let current = tokio::task::block_in_place(app_detector::detect_current_app);
+        let current = app_detector::detect_current_app().await;
         if edit_selection_target_changed(&captured.app_name, &current.app_name) {
             self.copy_to_clipboard_fallback(text, "focus_changed", &current.app_name);
             return;
@@ -1624,50 +1373,6 @@ impl PipelineHandle {
     /// Emit an Edit Selection outcome for the frontend to localize and surface.
     /// `status` is "success" | "fallback" | "fail"; `code` maps to an i18n key
     /// (empty for success); `app` is the target app name for interpolation.
-    /// The microphone went dead mid-session: another audio app grabbed it and
-    /// on macOS this process's CoreAudio stops delivering samples — a fresh
-    /// cpal stream does NOT recover, only relaunching the process does.
-    /// Auto-restart to recover. A marker file (which survives the restart)
-    /// guards against a loop: if we already restarted within the last 90s and
-    /// the mic is STILL dead, the cause is persistent (the other app still
-    /// holds the mic), so show a clear message instead of restarting again.
-    fn recover_stuck_mic(&self) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let marker = self
-            .app_handle
-            .path()
-            .app_data_dir()
-            .ok()
-            .map(|d| d.join(".last_audio_restart"));
-        let last = marker
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| s.trim().parse::<u64>().ok());
-        if let Some(last) = last {
-            if now.saturating_sub(last) < 90 {
-                tracing::warn!(
-                    "Mic still dead {}s after an auto-restart — not looping; asking user to free the mic",
-                    now.saturating_sub(last)
-                );
-                let _ = self.app_handle.emit(
-                    "pipeline:error",
-                    "麦克风无信号,可能被其他录音应用(如 Typeless / 会议软件)占用,请关闭后重试。",
-                );
-                return;
-            }
-        }
-        if let Some(p) = marker {
-            let _ = std::fs::write(&p, now.to_string());
-        }
-        tracing::warn!(
-            "Microphone delivered no audio (stuck) — auto-restarting OpenTypeless to recover"
-        );
-        self.app_handle.restart();
-    }
-
     fn emit_edit_result(&self, status: &str, code: &str, app: &str) {
         // Every Edit Selection outcome in one log line: the fail/fallback lanes
         // were event-emit-only, which made "why didn't it paste?" undiagnosable
@@ -1701,9 +1406,7 @@ impl PipelineHandle {
             "siliconflow" => "https://api.siliconflow.cn/v1/audio/transcriptions".to_string(),
             "deepgram" => "https://api.deepgram.com/v1/listen".to_string(),
             "assemblyai" => "https://api.assemblyai.com/v2/transcript".to_string(),
-            "qwen-asr" | "dashscope-stream" => {
-                "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation".to_string()
-            }
+            "qwen-asr" | "dashscope-stream" => stt::qwen_asr::ENDPOINT.to_owned(),
             _ => {
                 tracing::debug!(
                     "Unknown STT provider '{}', skipping pre-warm",
@@ -1714,7 +1417,7 @@ impl PipelineHandle {
         };
         tracing::debug!("Pre-warming HTTP connection to {}", stt_endpoint);
         let _ = self
-            .shared_client
+            .client()
             .head(&stt_endpoint)
             .timeout(std::time::Duration::from_secs(5))
             .send()
@@ -1731,7 +1434,7 @@ impl PipelineHandle {
             };
             tracing::debug!("Pre-warming LLM connection to {}", llm_url);
             let _ = self
-                .shared_client
+                .client()
                 .head(&llm_url)
                 .timeout(std::time::Duration::from_secs(5))
                 .send()
@@ -1933,6 +1636,49 @@ mod tests {
     };
 
     #[test]
+    fn releasing_a_key_during_preparation_still_stops_the_take() {
+        use super::PipelineState::*;
+        assert!(Preparing.can_stop());
+        assert!(Recording.can_stop());
+        assert!(!Transcribing.can_stop());
+        assert!(!Idle.can_stop());
+        assert_eq!(super::PipelineState::from_u8(Preparing.as_u8()), Preparing);
+    }
+
+    #[test]
+    fn normal_deadline_stops_but_overnight_recordings_are_discarded() {
+        use std::time::Duration;
+        let limit = Duration::from_secs(180);
+        let short = Duration::from_secs(4);
+        let overnight = Duration::from_secs(86400);
+        assert!(!super::stale_recording(short, short, limit));
+        assert!(!super::stale_recording(
+            limit,
+            limit + Duration::from_millis(120),
+            limit
+        ));
+        assert!(super::stale_recording(short, overnight, limit));
+        assert!(super::stale_recording(overnight, overnight, limit));
+        assert!(super::stale_recording(
+            short,
+            Duration::from_secs(60),
+            limit
+        ));
+    }
+
+    #[test]
+    fn recycle_http_pool_on_resume_without_replaying_requests() {
+        use std::time::{Duration, SystemTime};
+        let t = SystemTime::now();
+        assert!(!super::should_refresh_pool(t, t + Duration::from_secs(12)));
+        assert!(super::should_refresh_pool(
+            t,
+            t + Duration::from_secs(86400)
+        ));
+        assert!(super::should_refresh_pool(t, t - Duration::from_secs(20)));
+    }
+
+    #[test]
     fn target_unchanged_when_same_app() {
         assert!(!edit_selection_target_changed("TextEdit", "TextEdit"));
     }
@@ -2119,6 +1865,55 @@ mod tests {
             "readonly paste target",
             Some("")
         ));
+    }
+
+    #[tokio::test]
+    async fn stt_finalizer_abort_after_stop_does_not_poison_next_take() {
+        let finalizer = super::SttFinalizer::new();
+
+        // Take 1: arm, stop (signal), STT completes, then late abort (signal again).
+        let t1 = finalizer.arm();
+        finalizer.signal();
+        t1.notified().await;
+        finalizer.signal();
+
+        // Take 2: clear and arm — must NOT immediately resolve with a stale permit.
+        finalizer.clear();
+        let t2 = finalizer.arm();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(25), t2.notified())
+                .await
+                .is_err(),
+            "stale permit poisoned take 2"
+        );
+
+        // Real stop on Take 2 wakes t2 cleanly.
+        finalizer.signal();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(25), t2.notified())
+                .await
+                .is_ok(),
+            "signal on take 2 did not wake t2"
+        );
+    }
+
+    #[tokio::test]
+    async fn stt_finalizer_abort_during_setup_does_not_poison_next_take() {
+        let finalizer = super::SttFinalizer::new();
+
+        // Take 1: aborted before arm() was called.
+        finalizer.clear();
+        finalizer.signal();
+
+        // Take 2: clear and arm — must NOT immediately resolve.
+        finalizer.clear();
+        let t2 = finalizer.arm();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(25), t2.notified())
+                .await
+                .is_err(),
+            "setup abort permit poisoned take 2"
+        );
     }
 }
 

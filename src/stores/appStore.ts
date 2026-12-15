@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 
-export type PipelineState = 'idle' | 'recording' | 'transcribing' | 'polishing' | 'outputting'
+export type PipelineState =
+  'idle' | 'preparing' | 'recording' | 'transcribing' | 'polishing' | 'outputting'
 
 export type SttProvider =
   | 'deepgram'

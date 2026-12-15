@@ -2,8 +2,10 @@ import { useAppStore } from '../../stores/appStore'
 import { STT_PROVIDERS } from '../../lib/constants'
 import { testSttConnection } from '../../lib/tauri'
 import { CheckCircle2, XCircle, Loader2 } from 'lucide-react'
+import { useTranslation } from 'react-i18next'
 
 export function SttSetupStep() {
+  const { t } = useTranslation()
   const config = useAppStore((s) => s.config)
   const updateConfig = useAppStore((s) => s.updateConfig)
   const sttTestStatus = useAppStore((s) => s.sttTestStatus)
@@ -36,6 +38,9 @@ export function SttSetupStep() {
             </option>
           ))}
         </select>
+        {config.stt_provider === 'qwen-asr' && (
+          <p className="text-[12px] text-text-secondary mt-1.5">{t('settings.qwenHotwordHint')}</p>
+        )}
       </Field>
 
       <Field label="API Key">

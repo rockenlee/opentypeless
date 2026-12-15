@@ -26,7 +26,10 @@ pub const DEFAULT_API_BASE_URL: &str = "https://www.opentypeless.com";
 
 /// Read the cloud API base URL from the environment, falling back to the compiled default.
 pub fn api_base_url() -> String {
-    std::env::var("API_BASE_URL").unwrap_or_else(|_| DEFAULT_API_BASE_URL.to_string())
+    std::env::var("API_BASE_URL")
+        .unwrap_or_else(|_| DEFAULT_API_BASE_URL.to_string())
+        .trim_end_matches('/')
+        .to_string()
 }
 
 /// Cached hotkey mode to avoid loading config from disk on every keypress.
@@ -242,7 +245,7 @@ pub fn update_tray(app: &tauri::AppHandle, tooltip: Option<String>) {
     let _ = app.run_on_main_thread(move || {
         let is_recording = app_handle
             .try_state::<pipeline::PipelineHandle>()
-            .map(|p| p.current_state() == pipeline::PipelineState::Recording)
+            .map(|p| p.current_state().can_stop())
             .unwrap_or(false);
         let window_visible = app_handle
             .get_webview_window("main")
@@ -294,6 +297,7 @@ async fn test_audio_capture() -> Result<AudioCaptureTestResult, String> {
     let started = std::time::Instant::now();
     let (mut handle, mut audio_rx) =
         audio::AudioCaptureHandle::start(audio::AudioConfig::default())
+            .await
             .map_err(|e| e.to_string())?;
     let deadline = tokio::time::sleep(std::time::Duration::from_secs(3));
     tokio::pin!(deadline);
@@ -424,7 +428,11 @@ async fn test_stt_connection(
                 .map_err(|e| e.to_string())?;
             Ok(resp.status().is_success())
         }
-        "qwen-asr" | "dashscope-stream" => {
+        "qwen-asr" => stt::qwen_asr::QwenAsrProvider::check_connection(api_key)
+            .await
+            .map(|_| true)
+            .map_err(|e| e.to_string()),
+        "dashscope-stream" => {
             let client = reqwest::Client::new();
             let resp = client
                 .get("https://dashscope.aliyuncs.com/compatible-mode/v1/models")
@@ -731,7 +739,10 @@ async fn bench_stt_connection(
             }
             Ok(elapsed)
         }
-        "qwen-asr" | "dashscope-stream" => {
+        "qwen-asr" => stt::qwen_asr::QwenAsrProvider::check_connection(api_key)
+            .await
+            .map_err(|e| e.to_string()),
+        "dashscope-stream" => {
             let client = reqwest::Client::new();
             let t0 = std::time::Instant::now();
             let resp = client
@@ -1972,102 +1983,6 @@ fn parse_hotkey(s: &str) -> Option<Shortcut> {
     Some(Shortcut::new(mods, code))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_parse_hotkey_ctrl_slash() {
-        let s = parse_hotkey("Ctrl+/");
-        assert!(s.is_some());
-        let s = s.unwrap();
-        assert_eq!(s.mods, Modifiers::CONTROL);
-        assert_eq!(s.key, Code::Slash);
-    }
-
-    #[test]
-    fn test_parse_hotkey_ctrl_shift_a() {
-        let s = parse_hotkey("Ctrl+Shift+A");
-        assert!(s.is_some());
-        let s = s.unwrap();
-        assert_eq!(s.mods, Modifiers::CONTROL | Modifiers::SHIFT);
-        assert_eq!(s.key, Code::KeyA);
-    }
-
-    #[test]
-    fn test_parse_hotkey_case_insensitive() {
-        let s = parse_hotkey("cTrL+/");
-        assert!(s.is_some());
-        let s = s.unwrap();
-        assert_eq!(s.mods, Modifiers::CONTROL);
-        assert_eq!(s.key, Code::Slash);
-    }
-
-    #[test]
-    fn test_parse_hotkey_f_keys() {
-        for (key, expected) in [("F1", Code::F1), ("F12", Code::F12)] {
-            let s = parse_hotkey(&format!("Ctrl+{}", key));
-            assert!(s.is_some(), "Failed to parse Ctrl+{}", key);
-            assert_eq!(s.unwrap().key, expected);
-        }
-    }
-
-    #[test]
-    fn test_parse_hotkey_meta_modifier() {
-        for name in ["Meta", "Super", "Win", "Cmd"] {
-            let s = parse_hotkey(&format!("{}+A", name));
-            assert!(s.is_some(), "Failed to parse {}+A", name);
-            assert_eq!(s.unwrap().mods, Modifiers::SUPER);
-        }
-    }
-
-    #[test]
-    fn test_parse_hotkey_no_modifier() {
-        let s = parse_hotkey("A");
-        assert!(s.is_some());
-        assert_eq!(s.unwrap().mods, Modifiers::empty());
-    }
-
-    #[test]
-    fn test_parse_hotkey_invalid_key() {
-        let s = parse_hotkey("Alt+InvalidKey");
-        assert!(s.is_none());
-    }
-
-    #[test]
-    fn test_parse_hotkey_empty_string() {
-        let s = parse_hotkey("");
-        assert!(s.is_none());
-    }
-
-    #[test]
-    fn test_parse_hotkey_digits() {
-        let s = parse_hotkey("Ctrl+0");
-        assert!(s.is_some());
-        assert_eq!(s.unwrap().key, Code::Digit0);
-
-        let s = parse_hotkey("Ctrl+9");
-        assert!(s.is_some());
-        assert_eq!(s.unwrap().key, Code::Digit9);
-    }
-
-    #[test]
-    fn test_parse_hotkey_navigation_keys() {
-        for (key, expected) in [
-            ("Enter", Code::Enter),
-            ("Tab", Code::Tab),
-            ("Escape", Code::Escape),
-            ("Backspace", Code::Backspace),
-            ("Delete", Code::Delete),
-            ("Up", Code::ArrowUp),
-            ("Down", Code::ArrowDown),
-        ] {
-            let s = parse_hotkey(&format!("Alt+{}", key));
-            assert!(s.is_some(), "Failed to parse Alt+{}", key);
-            assert_eq!(s.unwrap().key, expected);
-        }
-    }
-}
 /// Platform log directory, mirroring tauri's app_data_dir convention. Built by
 /// hand because logging must start BEFORE the tauri app (plugin init, the
 /// stale-socket guard, and setup all log). Finder/Explorer launches discard
@@ -2358,8 +2273,7 @@ pub fn run() {
                                 if let Err(e) = pipeline.start().await {
                                     tracing::error!("Tray start recording failed: {}", e);
                                 }
-                            } else if pipeline.current_state() == pipeline::PipelineState::Recording
-                            {
+                            } else if pipeline.current_state().can_stop() {
                                 if let Err(e) = pipeline.stop().await {
                                     tracing::error!("Tray stop recording failed: {}", e);
                                 }
@@ -2548,4 +2462,101 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_hotkey_ctrl_slash() {
+        let s = parse_hotkey("Ctrl+/");
+        assert!(s.is_some());
+        let s = s.unwrap();
+        assert_eq!(s.mods, Modifiers::CONTROL);
+        assert_eq!(s.key, Code::Slash);
+    }
+
+    #[test]
+    fn test_parse_hotkey_ctrl_shift_a() {
+        let s = parse_hotkey("Ctrl+Shift+A");
+        assert!(s.is_some());
+        let s = s.unwrap();
+        assert_eq!(s.mods, Modifiers::CONTROL | Modifiers::SHIFT);
+        assert_eq!(s.key, Code::KeyA);
+    }
+
+    #[test]
+    fn test_parse_hotkey_case_insensitive() {
+        let s = parse_hotkey("cTrL+/");
+        assert!(s.is_some());
+        let s = s.unwrap();
+        assert_eq!(s.mods, Modifiers::CONTROL);
+        assert_eq!(s.key, Code::Slash);
+    }
+
+    #[test]
+    fn test_parse_hotkey_f_keys() {
+        for (key, expected) in [("F1", Code::F1), ("F12", Code::F12)] {
+            let s = parse_hotkey(&format!("Ctrl+{}", key));
+            assert!(s.is_some(), "Failed to parse Ctrl+{}", key);
+            assert_eq!(s.unwrap().key, expected);
+        }
+    }
+
+    #[test]
+    fn test_parse_hotkey_meta_modifier() {
+        for name in ["Meta", "Super", "Win", "Cmd"] {
+            let s = parse_hotkey(&format!("{}+A", name));
+            assert!(s.is_some(), "Failed to parse {}+A", name);
+            assert_eq!(s.unwrap().mods, Modifiers::SUPER);
+        }
+    }
+
+    #[test]
+    fn test_parse_hotkey_no_modifier() {
+        let s = parse_hotkey("A");
+        assert!(s.is_some());
+        assert_eq!(s.unwrap().mods, Modifiers::empty());
+    }
+
+    #[test]
+    fn test_parse_hotkey_invalid_key() {
+        let s = parse_hotkey("Alt+InvalidKey");
+        assert!(s.is_none());
+    }
+
+    #[test]
+    fn test_parse_hotkey_empty_string() {
+        let s = parse_hotkey("");
+        assert!(s.is_none());
+    }
+
+    #[test]
+    fn test_parse_hotkey_digits() {
+        let s = parse_hotkey("Ctrl+0");
+        assert!(s.is_some());
+        assert_eq!(s.unwrap().key, Code::Digit0);
+
+        let s = parse_hotkey("Ctrl+9");
+        assert!(s.is_some());
+        assert_eq!(s.unwrap().key, Code::Digit9);
+    }
+
+    #[test]
+    fn test_parse_hotkey_navigation_keys() {
+        for (key, expected) in [
+            ("Enter", Code::Enter),
+            ("Tab", Code::Tab),
+            ("Escape", Code::Escape),
+            ("Backspace", Code::Backspace),
+            ("Delete", Code::Delete),
+            ("Up", Code::ArrowUp),
+            ("Down", Code::ArrowDown),
+        ] {
+            let s = parse_hotkey(&format!("Alt+{}", key));
+            assert!(s.is_some(), "Failed to parse Alt+{}", key);
+            assert_eq!(s.unwrap().key, expected);
+        }
+    }
 }

@@ -12,6 +12,9 @@ import { useState, useEffect } from 'react'
  *  Bluetooth headset) into low-quality HFP mode while recording. */
 const BUILTIN_MIC_RE = /(MacBook|iMac|Mac mini|Mac Pro|Mac Studio).*Microphone/i
 
+// Qwen-Audio 3.1 doesn't accept Ukrainian as a language hint.
+const QWEN_LANGUAGES = LANGUAGES.filter((l) => l.value !== 'multi' && l.value !== 'uk')
+
 export function SttPane() {
   const config = useAppStore((s) => s.config)
   const updateConfig = useAppStore((s) => s.updateConfig)
@@ -32,6 +35,16 @@ export function SttPane() {
   }, [])
 
   const isCloud = config.stt_provider === 'cloud'
+  const isQwen = config.stt_provider === 'qwen-asr'
+  const languages = isQwen
+    ? [
+        { value: 'multi', label: t('settings.qwenBilingual') },
+        { value: 'auto', label: t('settings.qwenAutoDetect') },
+        ...QWEN_LANGUAGES,
+      ]
+    : LANGUAGES
+  const language =
+    isQwen && !languages.some((l) => l.value === config.stt_language) ? 'auto' : config.stt_language
 
   const handleTest = async () => {
     setSttTestStatus('testing')
@@ -69,7 +82,13 @@ export function SttPane() {
         <select
           value={config.stt_provider}
           onChange={(e) => {
-            updateConfig({ stt_provider: e.target.value as typeof config.stt_provider })
+            const provider = e.target.value as typeof config.stt_provider
+            updateConfig({
+              stt_provider: provider,
+              ...(isQwen && provider !== 'qwen-asr' && config.stt_language === 'auto'
+                ? { stt_language: 'multi' }
+                : {}),
+            })
             setSttTestStatus('idle')
             setSttLatencyMs(null)
           }}
@@ -174,16 +193,20 @@ export function SttPane() {
 
       <FormField label={t('settings.sttLanguage')}>
         <select
-          value={config.stt_language}
+          aria-label={t('settings.sttLanguage')}
+          value={language}
           onChange={(e) => updateConfig({ stt_language: e.target.value })}
           className="w-full px-3 py-2.5 bg-bg-secondary border border-border rounded-[10px] text-[13px] text-text-primary outline-none focus:border-border-focus transition-colors"
         >
-          {LANGUAGES.map((l) => (
+          {languages.map((l) => (
             <option key={l.value} value={l.value}>
               {l.label}
             </option>
           ))}
         </select>
+        {isQwen && (
+          <p className="text-[12px] text-text-secondary mt-1.5">{t('settings.qwenHotwordHint')}</p>
+        )}
       </FormField>
     </div>
   )

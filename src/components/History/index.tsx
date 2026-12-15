@@ -5,7 +5,7 @@ import { Search, Copy, Trash2, Bot } from 'lucide-react'
 import { spring } from '../../lib/animations'
 import { useAppStore } from '../../stores/appStore'
 import { clearHistory, deleteHistoryEntry } from '../../lib/tauri'
-import { toast } from '../Toast'
+import { toast } from '../../lib/toast'
 
 export function History() {
   const history = useAppStore((s) => s.history)

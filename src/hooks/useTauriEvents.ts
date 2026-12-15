@@ -3,7 +3,7 @@ import { listen } from '@tauri-apps/api/event'
 import { useAppStore } from '../stores/appStore'
 import type { PipelineState } from '../stores/appStore'
 import { getHistory, getHistoryCount, notifyEditSelection } from '../lib/tauri'
-import { toast } from '../components/Toast'
+import { toast } from '../lib/toast'
 import i18n from '../i18n'
 
 const LANG_LABEL: Record<string, string> = {
@@ -30,23 +30,24 @@ const LANG_LABEL: Record<string, string> = {
 }
 
 export function useTauriEvents() {
-  const {
-    setAudioVolume,
-    setPartialTranscript,
-    setFinalTranscript,
-    appendPolishedChunk,
-    setPipelineState,
-    setTargetApp,
-    setPipelineError,
-    setAccessibilityTrusted,
-    setHistory,
-    setHistoryCount,
-    setAgentStatus,
-    setAgentResult,
-    setEditSelection,
-    resetRecording,
-    updateConfig,
-  } = useAppStore()
+  // Select actions individually. Subscribing to the whole store here caused
+  // both main windows to re-render for every volume/transcript/config update,
+  // even though this hook only needs stable action references.
+  const setAudioVolume = useAppStore((s) => s.setAudioVolume)
+  const setPartialTranscript = useAppStore((s) => s.setPartialTranscript)
+  const setFinalTranscript = useAppStore((s) => s.setFinalTranscript)
+  const appendPolishedChunk = useAppStore((s) => s.appendPolishedChunk)
+  const setPipelineState = useAppStore((s) => s.setPipelineState)
+  const setTargetApp = useAppStore((s) => s.setTargetApp)
+  const setPipelineError = useAppStore((s) => s.setPipelineError)
+  const setAccessibilityTrusted = useAppStore((s) => s.setAccessibilityTrusted)
+  const setHistory = useAppStore((s) => s.setHistory)
+  const setHistoryCount = useAppStore((s) => s.setHistoryCount)
+  const setAgentStatus = useAppStore((s) => s.setAgentStatus)
+  const setAgentResult = useAppStore((s) => s.setAgentResult)
+  const setEditSelection = useAppStore((s) => s.setEditSelection)
+  const resetRecording = useAppStore((s) => s.resetRecording)
+  const updateConfig = useAppStore((s) => s.updateConfig)
 
   useEffect(() => {
     let cancelled = false
@@ -73,7 +74,7 @@ export function useTauriEvents() {
     addListener<string>('agent:status', setAgentStatus)
     addListener<PipelineState>('pipeline:state', (state) => {
       setPipelineState(state)
-      if (state === 'recording') {
+      if (state === 'preparing' || state === 'recording') {
         // Clear any previous error and agent result when starting a new pipeline run.
         // Also clear stale Edit Selection mode; a real Edit Selection run re-arms it
         // via the edit_selection:active event that follows this one.

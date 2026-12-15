@@ -1,0 +1,53 @@
+name: macOS arm64 package
+
+on:
+  push:
+    branches:
+      - 'build/macos-arm64-*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - run: npm ci
+      - run: npm test -- --reporter=dot
+      - name: Build for Apple silicon without a developer key
+        run: |
+          test "$(uname -m)" = arm64
+          npm run tauri build -- --ci --bundles app --config '{"bundle":{"macOS":{"signingIdentity":"-"}}}' -- --locked
+      - name: Check app and preserve executable permissions
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="src-tauri/target/release/bundle/macos/OpenTypeless.app"
+          test "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = com.opentypeless.app
+          lipo "$app/Contents/MacOS/opentypeless" -verify_arch arm64
+          codesign --verify --deep --strict "$app"
+          mkdir -p package
+          ditto -c -k --keepParent --norsrc "$app" package/OpenTypeless-macOS-arm64.zip
+          cd package
+          printf '%s\n' "$GITHUB_SHA" > commit.txt
+          shasum -a 256 OpenTypeless-macOS-arm64.zip | tee SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: OpenTypeless-macOS-arm64
+          path: package/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0

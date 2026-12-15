@@ -4,12 +4,6 @@ import { Loader2 } from 'lucide-react'
 import { useAppStore } from '../../../stores/appStore'
 import { updateConfig, setAutoStart } from '../../../lib/tauri'
 
-export function useDirtyConfig() {
-  const config = useAppStore((s) => s.config)
-  const savedConfig = useAppStore((s) => s.savedConfig)
-  return savedConfig !== null && JSON.stringify(config) !== JSON.stringify(savedConfig)
-}
-
 type SaveResult = 'idle' | 'success' | 'error'
 
 export function DirtyBar() {
@@ -20,6 +14,7 @@ export function DirtyBar() {
   const [saving, setSaving] = useState(false)
   const [saveResult, setSaveResult] = useState<SaveResult>('idle')
   const [errorMsg, setErrorMsg] = useState('')
+  const isDirty = savedConfig !== null && JSON.stringify(config) !== JSON.stringify(savedConfig)
 
   const handleSave = async () => {
     if (saving) return
@@ -72,6 +67,12 @@ export function DirtyBar() {
       : saveResult === 'error'
         ? 'text-error'
         : 'text-warning'
+
+  // Keep the component mounted after a successful save long enough to show
+  // confirmation. Settings used to conditionally render this component only
+  // while dirty, so setSavedConfig() immediately unmounted it and hid the
+  // success state entirely.
+  if (!isDirty && saveResult !== 'success') return null
 
   return (
     <motion.div

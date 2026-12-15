@@ -96,7 +96,10 @@ impl SttProvider for CloudSttProvider {
 
         let resp = self
             .client
-            .post(format!("{}/api/proxy/stt", self.api_base_url))
+            .post(format!(
+                "{}/api/proxy/stt",
+                self.api_base_url.trim_end_matches('/')
+            ))
             .header("Authorization", format!("Bearer {}", config.api_key))
             .multipart(form)
             .timeout(std::time::Duration::from_secs(60))

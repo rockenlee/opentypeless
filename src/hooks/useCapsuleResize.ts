@@ -20,6 +20,7 @@ function getSizeForState(
       return { width: 36, height: 36 }
     case 'recording':
       return { width: 200, height: 36 }
+    case 'preparing':
     case 'transcribing':
     case 'polishing':
       return { width: 220, height: 36 }
@@ -41,6 +42,7 @@ export function useCapsuleResize() {
   const prevWindowSize = useRef<{ width: number; height: number } | null>(null)
   const prevState = useRef<PipelineState>('idle')
   const prevAutoHide = useRef(false)
+  const prevError = useRef(false)
 
   const hasError = pipelineError !== null
 
@@ -58,11 +60,19 @@ export function useCapsuleResize() {
         const leftIdle = prevState.current === 'idle' && pipelineState !== 'idle'
         prevState.current = pipelineState
 
-        if (capsuleAutoHide && !contextMenuOpen && !capsuleExpanded) {
+        const errorCleared = prevError.current && !hasError
+        prevError.current = hasError
+        if (hasError || (becameIdle && !capsuleAutoHide)) {
+          // A microphone setup error may happen before recording ever started.
+          await win.show().catch(() => {})
+        } else if (capsuleAutoHide && !contextMenuOpen && !capsuleExpanded) {
           if (leftIdle) {
             // Show window when transitioning from idle to active
             await win.show().catch(() => {})
-          } else if (becameIdle && initialized.current) {
+          } else if (
+            (becameIdle || (errorCleared && pipelineState === 'idle')) &&
+            initialized.current
+          ) {
             // Hide window when returning to idle (after initial mount)
             await win.hide().catch(() => {})
             prevAutoHide.current = capsuleAutoHide

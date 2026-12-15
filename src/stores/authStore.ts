@@ -2,7 +2,7 @@ import { create } from 'zustand'
 import { invoke } from '@tauri-apps/api/core'
 import { authClient } from '../lib/auth-client'
 import { getSubscriptionStatus } from '../lib/api'
-import { toast } from '../components/Toast'
+import { toast } from '../lib/toast'
 
 let sttWarningShown = false
 let llmWarningShown = false

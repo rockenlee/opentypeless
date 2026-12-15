@@ -19,7 +19,7 @@ vi.mock('../../lib/api', () => ({
   getSubscriptionStatus: vi.fn(),
 }))
 
-vi.mock('../../components/Toast', () => ({
+vi.mock('../../lib/toast', () => ({
   toast: vi.fn(),
 }))
 

@@ -1,12 +1,10 @@
 use anyhow::Result;
 use async_trait::async_trait;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::SinkExt;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
+use super::stream::{self, WsStream};
 use super::{SttConfig, SttProvider, TranscriptEvent};
-
-type WsStream =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 pub struct AssemblyAiProvider {
     ws: Option<WsStream>,
@@ -30,6 +28,35 @@ impl AssemblyAiProvider {
              format_turns=true",
             config.sample_rate
         )
+    }
+
+    fn parse(v: &serde_json::Value) -> Option<TranscriptEvent> {
+        match v["type"].as_str()? {
+            "Turn" => {
+                let text = v["transcript"].as_str()?.trim();
+                if text.is_empty() {
+                    return None;
+                }
+                // Formatted interim turns are revisions, not new segments.
+                if v["turn_is_formatted"].as_bool() == Some(true)
+                    && v["end_of_turn"].as_bool() == Some(true)
+                {
+                    Some(TranscriptEvent::Final {
+                        text: text.to_string(),
+                        confidence: 1.0,
+                    })
+                } else {
+                    Some(TranscriptEvent::Partial {
+                        text: text.to_string(),
+                    })
+                }
+            }
+            "Termination" => Some(TranscriptEvent::SpeechEnded),
+            "Error" => Some(TranscriptEvent::Error {
+                message: v["error"].as_str().unwrap_or("Unknown error").to_string(),
+            }),
+            _ => None,
+        }
     }
 }
 
@@ -64,76 +91,39 @@ impl SttProvider for AssemblyAiProvider {
     }
 
     async fn recv_transcript(&mut self) -> Result<Option<TranscriptEvent>> {
-        let ws = match &mut self.ws {
-            Some(ws) => ws,
-            None => return Ok(None),
-        };
-
-        match ws.next().await {
-            Some(Ok(Message::Text(text))) => {
-                let v: serde_json::Value = serde_json::from_str(&text)?;
-                let msg_type = v["type"].as_str().unwrap_or("");
-
-                match msg_type {
-                    "Begin" => {
-                        tracing::info!(
-                            "AssemblyAI session started: {}",
-                            v["id"].as_str().unwrap_or("")
-                        );
-                        Ok(None)
-                    }
-                    "Turn" => {
-                        let transcript = v["transcript"].as_str().unwrap_or("").to_string();
-                        if transcript.is_empty() {
-                            return Ok(None);
-                        }
-                        let is_formatted = v["turn_is_formatted"].as_bool().unwrap_or(false);
-                        if is_formatted {
-                            Ok(Some(TranscriptEvent::Final {
-                                text: transcript,
-                                confidence: 1.0,
-                            }))
-                        } else {
-                            Ok(Some(TranscriptEvent::Partial { text: transcript }))
-                        }
-                    }
-                    "Termination" => {
-                        tracing::info!("AssemblyAI session terminated");
-                        Ok(Some(TranscriptEvent::SpeechEnded))
-                    }
-                    "Error" => {
-                        let msg = v["error"].as_str().unwrap_or("Unknown error").to_string();
-                        Ok(Some(TranscriptEvent::Error { message: msg }))
-                    }
-                    _ => Ok(None),
-                }
-            }
-            Some(Ok(Message::Close(_))) => {
-                tracing::info!("AssemblyAI WebSocket closed");
-                Ok(None)
-            }
-            Some(Err(e)) => {
-                tracing::error!("AssemblyAI WebSocket error: {}", e);
-                Ok(Some(TranscriptEvent::Error {
-                    message: e.to_string(),
-                }))
-            }
-            _ => Ok(None),
-        }
+        stream::recv(&mut self.ws, "AssemblyAI", Self::parse).await
     }
 
     async fn disconnect(&mut self) -> Result<Option<String>> {
-        if let Some(ws) = &mut self.ws {
-            let terminate = serde_json::json!({"type": "Terminate"});
-            let _ = ws.send(Message::Text(terminate.to_string())).await;
-            let _ = ws.close(None).await;
-        }
-        self.ws = None;
-        tracing::info!("AssemblyAI disconnected");
-        Ok(None)
+        let Some(ws) = self.ws.take() else {
+            return Ok(None);
+        };
+        let command = serde_json::json!({"type":"Terminate"});
+        stream::finish(ws, "AssemblyAI", command, Self::parse).await
     }
 
     fn name(&self) -> &str {
         "AssemblyAI"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formatted_interim_is_not_appended_as_a_second_final() {
+        let mut turn = serde_json::json!({
+            "type": "Turn", "turn_is_formatted": true, "end_of_turn": false, "transcript": "hello"
+        });
+        assert!(matches!(
+            AssemblyAiProvider::parse(&turn),
+            Some(TranscriptEvent::Partial { .. })
+        ));
+        turn["end_of_turn"] = true.into();
+        assert!(matches!(
+            AssemblyAiProvider::parse(&turn),
+            Some(TranscriptEvent::Final { .. })
+        ));
     }
 }

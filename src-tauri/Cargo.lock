@@ -3378,6 +3378,7 @@ dependencies = [
  "enigo",
  "futures-util",
  "http",
+ "objc2-foundation",
  "rdev",
  "reqwest 0.12.28",
  "rusqlite",

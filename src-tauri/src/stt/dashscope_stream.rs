@@ -3,15 +3,13 @@ use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
+use super::stream::{self, WsStream};
 use super::{SttConfig, SttProvider, TranscriptEvent};
 
 const WS_ENDPOINT: &str = "wss://dashscope.aliyuncs.com/api-ws/v1/inference";
 const CONNECT_TIMEOUT_SECS: u64 = 10;
 const TASK_START_TIMEOUT_SECS: u64 = 8;
 const RECV_TIMEOUT_SECS: u64 = 10;
-
-type WsStream =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 pub struct DashscopeStreamProvider {
     ws: Option<WsStream>,
@@ -37,6 +35,36 @@ impl DashscopeStreamProvider {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
         format!("{:010}{:09}", d.as_secs(), d.subsec_nanos())
+    }
+
+    fn parse(v: &serde_json::Value) -> Option<TranscriptEvent> {
+        match v["header"]["event"].as_str()? {
+            "result-generated" => {
+                let sentence = &v["payload"]["output"]["sentence"];
+                let text = sentence["text"].as_str()?.trim();
+                if text.is_empty() {
+                    return None;
+                }
+                if sentence["sentence_end"].as_bool() == Some(true) {
+                    Some(TranscriptEvent::Final {
+                        text: text.to_string(),
+                        confidence: 1.0,
+                    })
+                } else {
+                    Some(TranscriptEvent::Partial {
+                        text: text.to_string(),
+                    })
+                }
+            }
+            "task-finished" => Some(TranscriptEvent::SpeechEnded),
+            "task-failed" => Some(TranscriptEvent::Error {
+                message: v["header"]["error_message"]
+                    .as_str()
+                    .unwrap_or("DashScope 任务失败")
+                    .to_string(),
+            }),
+            _ => None,
+        }
     }
 }
 
@@ -170,83 +198,24 @@ impl SttProvider for DashscopeStreamProvider {
     }
 
     async fn recv_transcript(&mut self) -> Result<Option<TranscriptEvent>> {
-        let ws = match &mut self.ws {
-            Some(ws) => ws,
-            None => return Ok(None),
-        };
-
-        let msg =
-            tokio::time::timeout(std::time::Duration::from_secs(RECV_TIMEOUT_SECS), ws.next())
-                .await;
-
-        let msg = match msg {
-            Err(_) => {
-                // Timeout — no data from DashScope for RECV_TIMEOUT_SECS seconds.
-                // Return an error so the pipeline can clean up rather than hanging.
-                return Err(anyhow!(
-                    "DashScope: 接收超时 ({}s)，网络可能已断开",
-                    RECV_TIMEOUT_SECS
-                ));
-            }
-            Ok(inner) => inner,
-        };
-
-        match msg {
-            Some(Ok(Message::Text(text))) => {
-                let v: serde_json::Value = match serde_json::from_str(&text) {
-                    Ok(v) => v,
-                    Err(_) => return Ok(None),
-                };
-                match v["header"]["event"].as_str().unwrap_or("") {
-                    "result-generated" => {
-                        let sentence = &v["payload"]["output"]["sentence"];
-                        let transcript = sentence["text"].as_str().unwrap_or("").trim().to_string();
-                        if transcript.is_empty() {
-                            return Ok(None);
-                        }
-                        let is_final = sentence["sentence_end"].as_bool().unwrap_or(false);
-                        if is_final {
-                            Ok(Some(TranscriptEvent::Final {
-                                text: transcript,
-                                confidence: 1.0,
-                            }))
-                        } else {
-                            Ok(Some(TranscriptEvent::Partial { text: transcript }))
-                        }
-                    }
-                    "task-finished" => {
-                        tracing::info!("DashScope 实时流: 任务完成");
-                        Ok(None)
-                    }
-                    "task-failed" => {
-                        let msg = v["header"]["error_message"]
-                            .as_str()
-                            .unwrap_or("DashScope 任务失败")
-                            .to_string();
-                        Ok(Some(TranscriptEvent::Error { message: msg }))
-                    }
-                    _ => Ok(None),
-                }
-            }
-            Some(Ok(Message::Close(_))) => {
-                tracing::info!("DashScope 实时流: WebSocket 关闭");
-                Ok(None)
-            }
-            Some(Err(e)) => Ok(Some(TranscriptEvent::Error {
-                message: e.to_string(),
-            })),
-            None => Ok(None),
-            _ => Ok(None),
-        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(RECV_TIMEOUT_SECS),
+            stream::recv(&mut self.ws, "DashScope", Self::parse),
+        )
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "DashScope: 接收超时 ({}s)，网络可能已断开",
+                RECV_TIMEOUT_SECS
+            )
+        })?
     }
 
     async fn disconnect(&mut self) -> Result<Option<String>> {
-        let mut ws = match self.ws.take() {
-            Some(ws) => ws,
-            None => return Ok(None),
+        let Some(ws) = self.ws.take() else {
+            return Ok(None);
         };
-
-        let finish = serde_json::json!({
+        let command = serde_json::json!({
             "header": {
                 "action": "finish-task",
                 "task_id": self.task_id,
@@ -254,61 +223,7 @@ impl SttProvider for DashscopeStreamProvider {
             },
             "payload": { "input": {} }
         });
-        let _ = ws.send(Message::Text(finish.to_string())).await;
-
-        // Drain remaining messages — cap at 5s to avoid stalling the pipeline
-        let mut trailing = String::new();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            match tokio::time::timeout(remaining, ws.next()).await {
-                Ok(Some(Ok(Message::Text(text)))) => {
-                    let v: serde_json::Value = match serde_json::from_str(&text) {
-                        Ok(v) => v,
-                        Err(_) => continue,
-                    };
-                    match v["header"]["event"].as_str().unwrap_or("") {
-                        "result-generated" => {
-                            let sentence = &v["payload"]["output"]["sentence"];
-                            if sentence["sentence_end"].as_bool().unwrap_or(false) {
-                                let t = sentence["text"].as_str().unwrap_or("").trim().to_string();
-                                if !t.is_empty() {
-                                    if !trailing.is_empty() {
-                                        trailing.push(' ');
-                                    }
-                                    trailing.push_str(&t);
-                                }
-                            }
-                        }
-                        "task-finished" => break,
-                        "task-failed" => {
-                            tracing::error!("DashScope: disconnect 阶段任务失败");
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-                Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Err(_) => break,
-                Ok(Some(Err(e))) => {
-                    tracing::error!("DashScope: disconnect 阶段 WebSocket 错误: {}", e);
-                    break;
-                }
-                _ => {}
-            }
-        }
-
-        let _ = ws.close(None).await;
-        tracing::info!("DashScope 实时流: 已断开");
-
-        if trailing.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(trailing))
-        }
+        stream::finish(ws, "DashScope", command, Self::parse).await
     }
 
     fn name(&self) -> &str {

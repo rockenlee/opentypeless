@@ -1,6 +1,5 @@
 use anyhow::Result;
 use async_trait::async_trait;
-use futures_util::StreamExt;
 use reqwest::Client;
 
 use super::{prompt, ChunkCallback, LlmConfig, LlmProvider, PolishRequest, PolishResponse};
@@ -46,18 +45,7 @@ impl LlmProvider for CloudLlmProvider {
             .as_ref()
             .is_some_and(|s| !s.trim().is_empty());
 
-        let system_prompt = if req.edit_selection {
-            prompt::build_edit_selection_prompt()
-        } else {
-            prompt::build_system_prompt(
-                req.app_type,
-                &req.dictionary,
-                req.translate_enabled,
-                &req.target_lang,
-                has_selected_text,
-            )
-        };
-
+        let system_prompt = prompt::for_request(req);
         let mut messages = vec![serde_json::json!({ "role": "system", "content": system_prompt })];
         if has_selected_text {
             messages.push(serde_json::json!({
@@ -86,7 +74,10 @@ impl LlmProvider for CloudLlmProvider {
 
         let response = self
             .client
-            .post(format!("{}/api/proxy/llm", api_base_url))
+            .post(format!(
+                "{}/api/proxy/llm",
+                api_base_url.trim_end_matches('/')
+            ))
             .header("Authorization", format!("Bearer {}", config.api_key))
             .header("Content-Type", "application/json")
             .json(&body)
@@ -115,37 +106,7 @@ impl LlmProvider for CloudLlmProvider {
         }
 
         if let Some(callback) = on_chunk {
-            let mut full_text = String::new();
-            let mut stream = response.bytes_stream();
-            let mut buffer = String::new();
-
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk?;
-                buffer.push_str(&String::from_utf8_lossy(&chunk));
-
-                while let Some(line_end) = buffer.find('\n') {
-                    let line = buffer[..line_end].trim().to_string();
-                    buffer = buffer[line_end + 1..].to_string();
-
-                    if let Some(data) = line.strip_prefix("data: ") {
-                        if data == "[DONE]" {
-                            break;
-                        }
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
-                            if let Some(content) = v["choices"][0]["delta"]["content"].as_str() {
-                                if !content.is_empty() {
-                                    full_text.push_str(content);
-                                    callback(content);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            Ok(PolishResponse {
-                polished_text: full_text,
-            })
+            super::sse::read_polish_stream(response.bytes_stream(), callback).await
         } else {
             let v: serde_json::Value = response.json().await?;
             let text = v["text"]

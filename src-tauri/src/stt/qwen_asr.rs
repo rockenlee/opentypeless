@@ -1,14 +1,18 @@
-use anyhow::Result;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use base64::Engine as _;
+use serde_json::{json, Value};
 
-use super::{SttConfig, SttProvider, TranscriptEvent};
+use super::{whisper_compat::WhisperCompatProvider, SttConfig, SttProvider, TranscriptEvent};
 
-const ENDPOINT: &str =
+pub(crate) const ENDPOINT: &str =
     "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation";
-const MODEL: &str = "qwen3-asr-flash";
-/// ~6 MB PCM ≈ 3 min at 16kHz 16-bit mono. Base64 expands by 4/3 so the
-/// encoded payload stays under the 10 MB DashScope limit.
+const MODEL: &str = "qwen-audio-3.1-asr-flash";
+const MAX_HOTWORDS: usize = 2_000;
+const HOTWORD_WEIGHT: u8 = 3;
+// Covers the app's maximum 180 s of 16 kHz mono PCM, with callback headroom.
 const MAX_AUDIO_BYTES: usize = 6 * 1024 * 1024;
 
 pub struct QwenAsrProvider {
@@ -40,33 +44,134 @@ impl QwenAsrProvider {
         }
     }
 
-    fn build_wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
-        let data_len = pcm.len() as u32;
-        let byte_rate = sample_rate * 2; // mono 16-bit
-        let file_size = 36 + data_len;
-        let mut wav = Vec::with_capacity(44 + pcm.len());
-        wav.extend_from_slice(b"RIFF");
-        wav.extend_from_slice(&file_size.to_le_bytes());
-        wav.extend_from_slice(b"WAVE");
-        wav.extend_from_slice(b"fmt ");
-        wav.extend_from_slice(&16u32.to_le_bytes());
-        wav.extend_from_slice(&1u16.to_le_bytes());
-        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
-        wav.extend_from_slice(&sample_rate.to_le_bytes());
-        wav.extend_from_slice(&byte_rate.to_le_bytes());
-        wav.extend_from_slice(&2u16.to_le_bytes()); // block align
-        wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
-        wav.extend_from_slice(b"data");
-        wav.extend_from_slice(&data_len.to_le_bytes());
-        wav.extend_from_slice(pcm);
-        wav
+    // The pipeline maps the saved "multi" preference to None. Explicit "auto"
+    // leaves detection unconstrained, including when importing an unsupported locale.
+    fn request_body(pcm: &[u8], config: &SttConfig) -> Value {
+        let mut parameters = json!({
+            "format": "wav",
+            "sample_rate": config.sample_rate.to_string()
+        });
+        let lang = config
+            .language
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        match lang.as_str() {
+            "" | "multi" => parameters["language_hints"] = json!(["zh", "en"]),
+            "zh" | "en" | "ja" | "ko" | "fr" | "de" | "es" | "pt" | "ru" | "ar" | "hi" | "th"
+            | "vi" | "it" | "nl" | "tr" | "pl" | "id" | "ms" => {
+                parameters["language_hints"] = json!([lang]);
+            }
+            _ => {}
+        }
+
+        // Instant vocabulary accepts at most seven ASCII words or fifteen
+        // characters in a mixed-script entry. Never truncate an identifier.
+        let mut vocabulary = serde_json::Map::new();
+        for entry in &config.hotwords {
+            let word = entry.trim();
+            if word.chars().any(char::is_control) || !word.chars().any(char::is_alphanumeric) {
+                continue;
+            }
+            let valid = if word.is_ascii() {
+                word.split(' ').count() <= 7
+            } else {
+                word.chars().count() <= 15
+            };
+            if valid {
+                vocabulary.insert(word.to_owned(), HOTWORD_WEIGHT.into());
+                if vocabulary.len() == MAX_HOTWORDS {
+                    break;
+                }
+            }
+        }
+        if !vocabulary.is_empty() {
+            parameters["vocabulary"] = Value::Object(vocabulary);
+        }
+
+        let wav = WhisperCompatProvider::build_wav(pcm, config.sample_rate);
+        let mut uri = String::from("data:audio/wav;base64,");
+        base64::engine::general_purpose::STANDARD.encode_string(wav, &mut uri);
+        json!({
+            "model": MODEL,
+            "input": {"messages": [{
+                "role": "user",
+                "content": [{"type":"input_audio", "input_audio":{"data":uri}}]
+            }]},
+            "parameters": parameters
+        })
+    }
+
+    fn parse_response(status: reqwest::StatusCode, body: &[u8]) -> Result<Option<String>> {
+        let response: Value = serde_json::from_slice(body)
+            .with_context(|| format!("{MODEL}: invalid JSON (HTTP {status})"))?;
+        if !status.is_success() || response.get("code").is_some_and(|code| !code.is_null()) {
+            // The 3.1 endpoint returns this specific 400 for valid audio without speech.
+            if status == reqwest::StatusCode::BAD_REQUEST
+                && response["code"] == "CLIENT_ERROR"
+                && response["message"] == "ASR_RESPONSE_HAVE_NO_WORDS"
+            {
+                return Ok(None);
+            }
+            // Service messages can echo input. Only expose the status and error code.
+            let code = response["code"]
+                .as_str()
+                .filter(|s| {
+                    s.len() <= 80
+                        && s.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+                })
+                .unwrap_or("RecognitionError");
+            anyhow::bail!("{MODEL}: HTTP {status} ({code})");
+        }
+        // output.sentence.text may contain just the last segment of a long take.
+        let text = response["output"]["text"]
+            .as_str()
+            .context("Qwen Audio 3.1: missing output.text")?
+            .trim();
+        Ok((!text.is_empty()).then(|| text.to_owned()))
+    }
+
+    async fn recognize(
+        client: &reqwest::Client,
+        config: &SttConfig,
+        body: Value,
+        timeout: Duration,
+    ) -> Result<Option<String>> {
+        let response = client
+            .post(ENDPOINT)
+            .bearer_auth(config.api_key.trim())
+            .timeout(timeout)
+            .json(&body)
+            .send()
+            .await?;
+        let status = response.status();
+        Self::parse_response(status, &response.bytes().await?)
+    }
+
+    /// Check access to the actual ASR model without opening a microphone or
+    /// sending the user's dictionary. The generic model list cannot do this.
+    pub(crate) async fn check_connection(api_key: String) -> Result<u32> {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let config = SttConfig {
+            api_key,
+            ..Default::default()
+        };
+        let silence = vec![0; config.sample_rate as usize * 2];
+        let body = Self::request_body(&silence, &config);
+        let start = Instant::now();
+        Self::recognize(&client, &config, body, Duration::from_secs(10)).await?;
+        Ok(start.elapsed().as_millis() as u32)
     }
 }
 
 #[async_trait]
 impl SttProvider for QwenAsrProvider {
     async fn connect(&mut self, config: &SttConfig) -> Result<()> {
-        if config.api_key.is_empty() {
+        if config.api_key.trim().is_empty() {
             anyhow::bail!("Qwen ASR API key is empty");
         }
         self.stt_config = Some(config.clone());
@@ -92,8 +197,8 @@ impl SttProvider for QwenAsrProvider {
     }
 
     async fn disconnect(&mut self) -> Result<Option<String>> {
-        let config = match &self.stt_config {
-            Some(c) => c.clone(),
+        let config = match self.stt_config.take() {
+            Some(c) => c,
             None => return Ok(None),
         };
 
@@ -141,97 +246,184 @@ impl SttProvider for QwenAsrProvider {
             return Ok(None);
         }
 
-        let wav_data = Self::build_wav(&self.audio_buffer, config.sample_rate);
+        let body = Self::request_body(&self.audio_buffer, &config);
         self.audio_buffer.clear();
-
         tracing::info!(
-            "Qwen ASR: sending {:.1}s of audio (peak={}, rms={:.1})",
+            "{MODEL}: sending {:.1}s of audio (peak={}, rms={:.1})",
             audio_len_secs,
             peak,
             rms
         );
-
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&wav_data);
-        let audio_uri = format!("data:audio/wav;base64,{b64}");
-
-        // Build language hint. DashScope accepts "zh", "en", etc.; omit for auto-detect.
-        let language = config
-            .language
-            .as_deref()
-            .filter(|l| *l != "multi" && !l.is_empty())
-            .map(|l| l.to_string());
-
-        let mut asr_options = serde_json::json!({ "enable_itn": true });
-        if let Some(ref lang) = language {
-            asr_options["language"] = serde_json::Value::String(lang.clone());
-        }
-
-        // DashScope native format: audio content goes under input.messages, not top-level messages.
-        let body = serde_json::json!({
-            "model": MODEL,
-            "input": {
-                "messages": [{
-                    "role": "user",
-                    "content": [{ "type": "audio", "audio": audio_uri }]
-                }]
-            },
-            "parameters": asr_options
-        });
-
-        let resp = self
-            .client
-            .post(ENDPOINT)
-            .header("Authorization", format!("Bearer {}", config.api_key))
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .timeout(std::time::Duration::from_secs(60))
-            .send()
-            .await?;
-
-        let status = resp.status();
-        let text = resp.text().await?;
-
-        if !status.is_success() {
-            let preview: String = text.chars().take(200).collect();
-            tracing::error!("Qwen ASR HTTP {}: {}", status, preview);
-            anyhow::bail!("Qwen ASR error ({}): {}", status, preview);
-        }
-
-        let v: serde_json::Value = serde_json::from_str(&text)?;
-        // Truncate by CHARS, not bytes: the response is UTF-8 (Chinese is 3
-        // bytes/char), so a byte slice like &text[..500] panics when byte 500
-        // lands mid-character — which is exactly what froze long recordings
-        // (longer transcript → response > 500 bytes → slice → panic → the STT
-        // task dies without signalling stt_done → stop() hangs on "Transcribing").
-        let preview: String = text.chars().take(500).collect();
-        tracing::debug!("Qwen ASR raw response: {}", preview);
-
-        // DashScope returns content as either a plain string or an array of {type,text} objects.
-        let content = &v["output"]["choices"][0]["message"]["content"];
-        let transcript = if let Some(s) = content.as_str() {
-            s.trim().to_string()
-        } else if let Some(arr) = content.as_array() {
-            // [{type:"text", text:"..."}] format
-            arr.iter()
-                .filter_map(|item| item["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("")
-                .trim()
-                .to_string()
-        } else {
-            let preview: String = text.chars().take(300).collect();
-            anyhow::bail!("Qwen ASR: unexpected response shape: {}", preview);
-        };
-
-        if transcript.is_empty() {
-            return Ok(None);
-        }
-
-        tracing::info!("Qwen ASR transcription: {} chars", transcript.len());
-        Ok(Some(transcript))
+        Self::recognize(&self.client, &config, body, Duration::from_secs(60)).await
     }
 
     fn name(&self) -> &str {
-        "Qwen3-ASR-Flash"
+        MODEL
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::StatusCode;
+
+    fn body(language: Option<&str>, hotwords: Vec<String>) -> Value {
+        let config = SttConfig {
+            language: language.map(str::to_owned),
+            hotwords,
+            ..Default::default()
+        };
+        QwenAsrProvider::request_body(&[1, 2, 3, 4], &config)
+    }
+
+    #[test]
+    fn saved_provider_uses_31_and_bilingual_native_wav_contract() {
+        let provider = crate::stt::create_provider("qwen-asr", None).unwrap();
+        assert_eq!(provider.name(), "qwen-audio-3.1-asr-flash");
+        for lang in [None, Some("multi"), Some(" Multi "), Some("")] {
+            let b = body(lang, vec![]);
+            assert_eq!(b["model"], provider.name());
+            assert_eq!(
+                b["parameters"],
+                json!({
+                    "format":"wav","sample_rate":"16000","language_hints":["zh","en"]
+                })
+            );
+            let msg = &b["input"]["messages"][0];
+            assert_eq!(msg["role"], "user");
+            let part = &msg["content"][0];
+            assert_eq!(part["type"], "input_audio");
+            assert!(part.get("audio").is_none());
+            let encoded = part["input_audio"]["data"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("data:audio/wav;base64,")
+                .unwrap();
+            let wav = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .unwrap();
+            assert_eq!(&wav[..4], b"RIFF");
+            assert_eq!(&wav[24..28], &16000u32.to_le_bytes());
+            assert_eq!(&wav[44..], &[1, 2, 3, 4]);
+        }
+    }
+
+    #[test]
+    fn single_language_and_unrestricted_detection_remain_selectable() {
+        for lang in ["en", "zh", "ja", "tr", " FR "] {
+            assert_eq!(
+                body(Some(lang), vec![])["parameters"]["language_hints"],
+                json!([lang.trim().to_ascii_lowercase()])
+            );
+        }
+        for lang in ["auto", " AUTO ", "uk", "unknown"] {
+            assert!(body(Some(lang), vec![])["parameters"]
+                .get("language_hints")
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn native_vocabulary_is_bounded_deduplicated_and_never_truncated() {
+        let mut words: Vec<String> = [
+            " OpenTypeless ",
+            "OpenTypeless",
+            "云端ASR",
+            "user_name",
+            "web-server",
+            "two words",
+            "a b c d e f g h",
+            "",
+            " \n ",
+            "---",
+            "two\nlines",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        words.extend(["词".repeat(15), "词".repeat(16)]);
+        let words = body(None, words);
+        let v = words["parameters"]["vocabulary"].as_object().unwrap();
+        assert_eq!(v.len(), 6);
+        for word in [
+            "OpenTypeless",
+            "云端ASR",
+            "user_name",
+            "web-server",
+            "two words",
+            &"词".repeat(15),
+        ] {
+            assert_eq!(v[word], 3);
+        }
+        let many = body(None, (0..2050).map(|i| format!("name{i}")).collect());
+        assert_eq!(
+            many["parameters"]["vocabulary"].as_object().unwrap().len(),
+            2000
+        );
+    }
+
+    #[test]
+    fn complete_text_wins_over_last_sentence_and_empty_is_not_an_error() {
+        assert_eq!(
+            QwenAsrProvider::parse_response(
+                StatusCode::OK,
+                br#"{"output":{"text":"\nFirst. Next.\n","sentence":{"text":"Next."}}}"#
+            )
+            .unwrap()
+            .as_deref(),
+            Some("First. Next.")
+        );
+        assert_eq!(
+            QwenAsrProvider::parse_response(StatusCode::OK, br#"{"output":{"text":" "}}"#).unwrap(),
+            None
+        );
+        assert_eq!(
+            QwenAsrProvider::parse_response(
+                StatusCode::BAD_REQUEST,
+                br#"{"code":"CLIENT_ERROR","message":"ASR_RESPONSE_HAVE_NO_WORDS"}"#
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn malformed_output_auth_and_service_errors_are_not_silence() {
+        for (status, body) in [
+            (StatusCode::OK, r#"{"output":{"sentence":{"text":"last"}}}"#),
+            (
+                StatusCode::OK,
+                r#"{"code":"ServiceError","message":"private audio"}"#,
+            ),
+            (
+                StatusCode::UNAUTHORIZED,
+                r#"{"code":"InvalidApiKey","message":"private audio"}"#,
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                r#"{"code":"CLIENT_ERROR","message":"private audio"}"#,
+            ),
+            (StatusCode::BAD_GATEWAY, "private audio"),
+        ] {
+            let err = QwenAsrProvider::parse_response(status, body.as_bytes()).unwrap_err();
+            assert!(!err.to_string().contains("private audio"));
+        }
+    }
+
+    #[tokio::test]
+    async fn silent_audio_skips_http_and_does_not_leak_into_next_take() {
+        let mut provider = QwenAsrProvider::new();
+        provider
+            .connect(&SttConfig {
+                api_key: "test".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        provider.send_audio(&[0; 3200]).await.unwrap();
+        assert_eq!(provider.disconnect().await.unwrap(), None);
+        assert!(provider.audio_buffer.is_empty());
+        assert!(provider.stt_config.is_none());
+        assert_eq!(provider.disconnect().await.unwrap(), None);
     }
 }

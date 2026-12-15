@@ -40,7 +40,7 @@ function CapsuleApp() {
     // and the capsule would stay on the small idle dot forever.
     setPipelineError(null)
 
-    // Load config so DurationTimer gets the correct max_recording_seconds
+    // Restore the capsule language and visibility preferences.
     getConfig()
       .then((config) => {
         setConfig(config)

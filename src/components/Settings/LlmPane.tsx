@@ -24,19 +24,43 @@ export function LlmPane() {
   const setModels = useAppStore((s) => s.setLlmModels)
   const [fetchingModels, setFetchingModels] = useState(false)
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const modelsRequestRef = useRef(0)
+  const modelsContextRef = useRef(
+    `${config.llm_provider}\u0000${config.llm_api_key}\u0000${config.llm_base_url}`,
+  )
+
+  const modelsContext = `${config.llm_provider}\u0000${config.llm_api_key}\u0000${config.llm_base_url}`
+
+  // The model list is cached while switching settings panes, but it belongs to
+  // one provider/key/base URL combination. Clear it when that context changes
+  // so a new credential never shows stale models from the previous endpoint.
+  // Invalidate any in-flight request at the same time. Without this guard, a
+  // slow response for the old key could repopulate the cache after the user
+  // has already switched providers.
+  useEffect(() => {
+    if (modelsContextRef.current === modelsContext) return
+    modelsContextRef.current = modelsContext
+    modelsRequestRef.current += 1
+    setModels([])
+    // A context switch can invalidate an in-flight request before its
+    // finally block runs. Clear the spinner here so removing a key or base
+    // URL cannot leave the pane stuck in a loading state.
+    setFetchingModels(false)
+  }, [modelsContext, setModels])
 
   const doFetchModels = useCallback(
     async (apiKey: string, baseUrl: string) => {
       if (!baseUrl) return
+      const requestId = ++modelsRequestRef.current
       setFetchingModels(true)
       try {
         const list = await fetchLlmModels(apiKey, baseUrl)
-        setModels(list)
+        if (requestId === modelsRequestRef.current) setModels(list)
       } catch {
         // Do not clear existing cache on failure — avoids infinite retry loop
         // (clearing would re-trigger the useEffect that checks models.length > 0)
       } finally {
-        setFetchingModels(false)
+        if (requestId === modelsRequestRef.current) setFetchingModels(false)
       }
     },
     [setModels],

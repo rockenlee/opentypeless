@@ -87,6 +87,7 @@
     "holdAndSay": "Hold and say something"
   },
   "capsule": {
+    "preparing": "Preparing microphone…",
     "cancelRecording": "Cancel recording",
     "transcribing": "Transcribing...",
     "cancelProcessing": "Cancel processing",
@@ -194,6 +195,9 @@
     "connectionFailed": "Connection failed",
     "storedLocally": "Stored locally on your device. Never sent to OpenTypeless servers.",
     "sttLanguage": "Language",
+    "qwenBilingual": "Chinese and English (default)",
+    "qwenAutoDetect": "Auto-detect language",
+    "qwenHotwordHint": "OpenTypeless sends eligible short dictionary terms to Alibaba Cloud as hotwords with your audio. Dictionary pronunciations stay on your device for this step.",
     "model": "Model",
     "fetchModels": "Fetch available models",
     "modelsAvailable": "{{count}} models available",

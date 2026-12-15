@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { X } from 'lucide-react'
 import { useAppStore, type DictionaryEntry } from '../../stores/appStore'
 import { bulkAddDictionaryEntries, getDictionary } from '../../lib/tauri'
-import { toast } from '../Toast'
+import { toast } from '../../lib/toast'
 
 interface ParsedLine {
   line: number

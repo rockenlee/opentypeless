@@ -33,6 +33,9 @@ vi.mock('react-i18next', () => ({
         'settings.connectionFailed': 'Connection failed',
         'settings.storedLocally': 'Stored locally',
         'settings.sttLanguage': 'STT Language',
+        'settings.qwenBilingual': 'Chinese and English (default)',
+        'settings.qwenAutoDetect': 'Auto-detect language',
+        'settings.qwenHotwordHint': 'Dictionary hotwords are sent to Alibaba Cloud',
         'settings.cloudSttPro': 'Cloud STT (Pro)',
         'settings.sttSignInHint': 'Sign in to use cloud STT',
         'settings.sttUpgradeHint': 'Upgrade to Pro to use cloud STT',
@@ -271,6 +274,54 @@ describe('SttPane', () => {
   })
 
   describe('Language selection', () => {
+    it('keeps the existing Qwen provider and multi value for Chinese and English', () => {
+      mockAppStore.config.stt_provider = 'qwen-asr'
+      mockAppStore.config.stt_language = 'multi'
+      render(<SttPane />)
+      expect(screen.getByRole('option', { name: /Qwen-Audio 3.1 ASR Flash/ })).toHaveValue(
+        'qwen-asr',
+      )
+      const language = screen.getByRole('combobox', { name: 'STT Language' })
+      expect(language).toHaveDisplayValue('Chinese and English (default)')
+      expect(screen.getByText('Dictionary hotwords are sent to Alibaba Cloud')).toBeInTheDocument()
+      expect(mockAppStore.updateConfig).not.toHaveBeenCalled()
+      fireEvent.change(language, { target: { value: 'auto' } })
+      expect(mockAppStore.updateConfig).toHaveBeenCalledWith({ stt_language: 'auto' })
+      fireEvent.change(language, { target: { value: 'ja' } })
+      expect(mockAppStore.updateConfig).toHaveBeenCalledWith({ stt_language: 'ja' })
+    })
+
+    it('displays automatic detection for an unsupported hint without modifying saved settings', () => {
+      mockAppStore.config.stt_provider = 'qwen-asr'
+      mockAppStore.config.stt_language = 'uk'
+      render(<SttPane />)
+      expect(screen.getByRole('combobox', { name: 'STT Language' })).toHaveValue('auto')
+      expect(screen.queryByRole('option', { name: /Ukrainian/ })).not.toBeInTheDocument()
+      expect(mockAppStore.updateConfig).not.toHaveBeenCalled()
+    })
+
+    it('uses the standard multi value when leaving Qwen auto-detection', () => {
+      mockAppStore.config.stt_provider = 'qwen-asr'
+      mockAppStore.config.stt_language = 'auto'
+      render(<SttPane />)
+      fireEvent.change(screen.getAllByRole('combobox')[0], { target: { value: 'deepgram' } })
+      expect(mockAppStore.updateConfig).toHaveBeenCalledWith({
+        stt_provider: 'deepgram',
+        stt_language: 'multi',
+      })
+    })
+
+    it('keeps the standard detection label and language options for other providers', () => {
+      mockAppStore.config.stt_language = 'multi'
+      render(<SttPane />)
+      expect(screen.getByRole('combobox', { name: 'STT Language' })).toHaveDisplayValue(
+        'Auto Detect',
+      )
+      expect(screen.getByRole('option', { name: /Ukrainian/ })).toHaveValue('uk')
+      expect(screen.queryByText(/Dictionary hotwords/)).not.toBeInTheDocument()
+      expect(screen.queryByRole('option', { name: 'Auto-detect language' })).not.toBeInTheDocument()
+    })
+
     it('renders language dropdown with current value', () => {
       render(<SttPane />)
       const selects = screen.getAllByRole('combobox')

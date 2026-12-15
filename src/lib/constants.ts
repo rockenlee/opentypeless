@@ -5,7 +5,9 @@ export const APP_REPO_URL = 'https://github.com/tover0314-w/opentypeless'
 export const APP_LICENSE_URL = 'https://github.com/tover0314-w/opentypeless/blob/main/LICENSE'
 // Cloud API base URL — defaults to www.opentypeless.com but can be overridden via VITE_API_BASE_URL env var.
 // All core features (BYOK mode) work without any cloud connection.
-export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? 'https://www.opentypeless.com'
+export const API_BASE_URL = (
+  import.meta.env.VITE_API_BASE_URL ?? 'https://www.opentypeless.com'
+).replace(/\/+$/, '')
 
 export const FREE_PLAN = {
   sttMinutes: 15,
@@ -32,7 +34,7 @@ export const STT_PROVIDERS = [
   { value: 'groq-whisper', label: 'Groq Whisper' },
   { value: 'siliconflow', label: 'SiliconFlow (硅基流动)' },
   { value: 'dashscope-stream', label: 'DashScope 实时转写 (阿里百炼)' },
-  { value: 'qwen-asr', label: 'Qwen3-ASR-Flash 批处理 (阿里百炼)' },
+  { value: 'qwen-asr', label: 'Qwen-Audio 3.1 ASR Flash (阿里百炼)' },
   { value: 'cloud', label: 'OpenTypeless Cloud' },
 ] as const
 

@@ -3,6 +3,7 @@ pub mod cloud;
 pub mod dashscope_stream;
 pub mod deepgram;
 pub mod qwen_asr;
+mod stream;
 pub mod whisper_compat;
 
 use anyhow::Result;
@@ -17,8 +18,7 @@ pub struct SttConfig {
     pub language: Option<String>,
     pub smart_format: bool,
     pub sample_rate: u32,
-    /// Vocabulary words passed as a `prompt` hint to providers that support it
-    /// (Groq Whisper, OpenAI Whisper). Improves recognition of proper nouns.
+    /// Provider-specific hints for Qwen Audio and compatible Whisper models.
     #[serde(default)]
     pub hotwords: Vec<String>,
 }
@@ -49,7 +49,7 @@ pub trait SttProvider: Send + Sync {
     async fn connect(&mut self, config: &SttConfig) -> Result<()>;
     async fn send_audio(&mut self, chunk: &[u8]) -> Result<()>;
     async fn recv_transcript(&mut self) -> Result<Option<TranscriptEvent>>;
-    /// Disconnect and optionally return a final transcript (for file-based providers).
+    /// Return the batch transcript or any trailing finals buffered by the stream.
     async fn disconnect(&mut self) -> Result<Option<String>>;
     fn name(&self) -> &str;
 }
@@ -57,14 +57,14 @@ pub trait SttProvider: Send + Sync {
 pub fn create_provider(
     provider_name: &str,
     client: Option<reqwest::Client>,
-) -> Box<dyn SttProvider> {
+) -> Result<Box<dyn SttProvider>> {
     let make = |cfg: WhisperCompatConfig| -> Box<dyn SttProvider> {
         match client {
             Some(ref c) => Box::new(WhisperCompatProvider::with_client(cfg, c.clone())),
             None => Box::new(WhisperCompatProvider::new(cfg)),
         }
     };
-    match provider_name {
+    Ok(match provider_name {
         "cloud" => {
             let api_base_url = crate::api_base_url();
             match client {
@@ -75,6 +75,7 @@ pub fn create_provider(
                 None => Box::new(cloud::CloudSttProvider::new(api_base_url)),
             }
         }
+        "deepgram" => Box::new(deepgram::DeepgramProvider::new()),
         "assemblyai" => Box::new(assemblyai::AssemblyAiProvider::new()),
         "dashscope-stream" => Box::new(dashscope_stream::DashscopeStreamProvider::new()),
         "qwen-asr" => match client {
@@ -109,12 +110,26 @@ pub fn create_provider(
             extra_fields: &[],
             supports_prompt: false,
         }),
-        _ => make(WhisperCompatConfig {
-            provider_name: "GLM-ASR",
-            endpoint: "https://open.bigmodel.cn/api/paas/v4/audio/transcriptions",
-            model: "glm-asr-2512",
-            extra_fields: &[("stream", "false")],
-            supports_prompt: false,
-        }),
+        _ => {
+            anyhow::bail!("Unrecognized speech provider. Please check Speech Recognition settings.")
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_provider_never_receives_audio_or_credentials() {
+        assert!(create_provider("unknown", None).is_err());
+    }
+
+    #[test]
+    fn deepgram_uses_its_own_endpoint() {
+        assert_eq!(
+            create_provider("deepgram", None).unwrap().name(),
+            "Deepgram Nova-3"
+        );
     }
 }
