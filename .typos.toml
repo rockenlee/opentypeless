@@ -38,3 +38,8 @@ extend-exclude = [
 ]
 
 [default.extend-identifiers]
+# Keep the Edit Selection fixture's documented environment variable names.
+OT_EDIT_FIXTURE_ = "OT_EDIT_FIXTURE_"
+OT_EDIT_FIXTURE_API_KEY = "OT_EDIT_FIXTURE_API_KEY"
+OT_EDIT_FIXTURE_BASE_URL = "OT_EDIT_FIXTURE_BASE_URL"
+OT_EDIT_FIXTURE_MODEL = "OT_EDIT_FIXTURE_MODEL"
