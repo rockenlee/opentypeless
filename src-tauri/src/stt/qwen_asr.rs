@@ -422,7 +422,10 @@ mod tests {
             .await
             .unwrap();
         provider.send_audio(&[0; 3200]).await.unwrap();
-        provider.send_audio(&(-499_i16).to_le_bytes()).await.unwrap();
+        provider
+            .send_audio(&(-499_i16).to_le_bytes())
+            .await
+            .unwrap();
         // A trailing byte is not a complete PCM sample and must be ignored.
         provider.send_audio(&[0xff]).await.unwrap();
         assert_eq!(provider.disconnect().await.unwrap(), None);
