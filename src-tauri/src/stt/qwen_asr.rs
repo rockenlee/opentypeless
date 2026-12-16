@@ -218,8 +218,9 @@ impl SttProvider for QwenAsrProvider {
             let mut peak: i32 = 0;
             let mut sum_sq: f64 = 0.0;
             let mut n: usize = 0;
-            for pair in self.audio_buffer.chunks_exact(2) {
-                let s = i16::from_le_bytes([pair[0], pair[1]]) as i32;
+            let (samples, _) = self.audio_buffer.as_chunks::<2>();
+            for &sample in samples {
+                let s = i32::from(i16::from_le_bytes(sample));
                 peak = peak.max(s.abs());
                 sum_sq += (s as f64) * (s as f64);
                 n += 1;
@@ -421,6 +422,9 @@ mod tests {
             .await
             .unwrap();
         provider.send_audio(&[0; 3200]).await.unwrap();
+        provider.send_audio(&(-499_i16).to_le_bytes()).await.unwrap();
+        // A trailing byte is not a complete PCM sample and must be ignored.
+        provider.send_audio(&[0xff]).await.unwrap();
         assert_eq!(provider.disconnect().await.unwrap(), None);
         assert!(provider.audio_buffer.is_empty());
         assert!(provider.stt_config.is_none());
